@@ -1,0 +1,17 @@
+# 本地运行数据（含个人 m3u 历史、测试源）
+m3u_history.txt
+m3u_player.cfg
+_m3u_tmp.txt
+_m3u_*.txt
+
+# 调试 / 验证产物
+*.bmp
+_*.py
+_mq_debug.exe
+
+# 编辑器与编译中间文件
+*.obj
+*.pdb
+
+# WorkBuddy 项目数据
+.workbuddy/
