@@ -13,12 +13,56 @@ from tkinter import ttk, messagebox, font as tkfont
 from urllib.request import Request, urlopen
 from urllib.parse import urljoin, urlsplit
 
+# Windows API for console window management
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+
 URL_RE = re.compile(r'^[a-z][a-z0-9+.-]*://', re.I)
 ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
 SUB_ARGS = ['--sub-auto=all']
 DEFAULT_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
 MIN_W, MAX_W = 250, 320
+
+
+# Windows console window management
+def _show_console():
+    """显示控制台窗口（Windows）"""
+    if os.name != 'nt':
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        # 分配新控制台
+        kernel32.AllocConsole()
+        # 重定向标准输出/错误到控制台
+        import sys
+        sys.stdout = open('CONOUT$', 'w', encoding='utf-8', errors='replace')
+        sys.stderr = open('CONOUT$', 'w', encoding='utf-8', errors='replace')
+        # 获取控制台窗口句柄并显示
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW = 5
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _hide_console():
+    """隐藏控制台窗口（Windows）"""
+    if os.name != 'nt':
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.ShowWindow(hwnd, 0)  # SW_HIDE = 0
+        # 释放控制台
+        kernel32.FreeConsole()
+    except Exception:
+        pass
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HISTORY_PATH = os.path.join(BASE_DIR, 'm3u_history.json')
 MPV_DIR = os.path.join(BASE_DIR, 'mpv')
@@ -197,6 +241,7 @@ class App:
         self.ua = tk.StringVar(value=DEFAULT_UA)
         self.ref = tk.StringVar(value='')
         self._build()
+        self._apply_empty_state()
         root.bind('<Control-v>', self.paste)
         root.bind('<Control-V>', self.paste)
         root.bind('<Configure>', self._on_configure)
@@ -252,7 +297,16 @@ class App:
         return lb
 
     def _build(self):
-        top = ttk.Frame(self.root, padding=(4, 4, 4, 2))
+        # 全部控件收进一个容器；空状态时整体隐藏，只显示中英文说明
+        self.content = ttk.Frame(self.root)
+        self.hint = tk.Label(
+            self.root,
+            text='请通过粘贴(Ctrl-V)直播源m3u链接或文件地址。\n\n'
+                 'Please paste (Ctrl-V) an m3u playlist URL or a local file path.',
+            wraplength=MIN_W - 40, justify='center',
+            foreground='#2B2F37', font=('Microsoft YaHei UI', 10),
+            padx=16, pady=24)
+        top = ttk.Frame(self.content, padding=(4, 4, 4, 2))
         top.pack(fill='x')
         self.src_box = ttk.Combobox(top, textvariable=self.src, width=12,
                                     values=self.history)
@@ -262,9 +316,9 @@ class App:
         self.btn_cat.pack(side='left', padx=(0, 4))
         self.btn_console = ttk.Button(top, text='日志', command=self.toggle_console, width=5)
         self.btn_console.pack(side='left')
-        ttk.Label(self.root, textvariable=self.status, foreground='#555').pack(fill='x', padx=6)
+        ttk.Label(self.content, textvariable=self.status, foreground='#555').pack(fill='x', padx=6)
 
-        self.pane = ttk.PanedWindow(self.root, orient='horizontal')
+        self.pane = ttk.PanedWindow(self.content, orient='horizontal')
         self.pane.pack(fill='both', expand=True, padx=4, pady=4)
         self.left, self.right = ttk.Frame(self.pane), ttk.Frame(self.pane)
         self.pane.add(self.left, weight=1)
@@ -279,13 +333,13 @@ class App:
         self.chan_menu.add_command(label='复制播放地址', command=self.copy_url)
         self.chan.bind('<Button-3>', self.on_chan_right)
 
-        bottom = ttk.Frame(self.root, padding=4)
+        bottom = ttk.Frame(self.content, padding=4)
         bottom.pack(fill='x')
         ttk.Label(bottom, text='mpv:').pack(side='left')
         ttk.Entry(bottom, textvariable=self.mpv, width=12).pack(side='left', padx=4, fill='x', expand=True)
 
         # 控制台面板（默认隐藏）：反盗链参数 + mpv 播放输出，纵向排列避免撑宽窗口
-        self.console = ttk.Frame(self.root)
+        self.console = ttk.Frame(self.content)
         cfg = ttk.Frame(self.console, padding=(4, 0, 4, 4))
         cfg.pack(fill='x')
         r1 = ttk.Frame(cfg)
@@ -308,6 +362,15 @@ class App:
         self.log.config(yscrollcommand=sb.set)
         self.log.pack(side='left', fill='both', expand=True)
         sb.pack(side='right', fill='y')
+
+    def _apply_empty_state(self):
+        """无节目单时隐藏全部控件，仅显示中英文说明"""
+        if self.channels:
+            self.hint.pack_forget()
+            self.content.pack(fill='both', expand=True)
+        else:
+            self.content.pack_forget()
+            self.hint.pack(fill='both', expand=True)
 
     def _on_configure(self, event=None):
         # 用户手动拖窄/拉宽后记住宽度，后续切换类别不再弹回自动宽度
@@ -392,6 +455,7 @@ class App:
         self.groups = {}
         for c in channels:
             self.groups.setdefault(c['group'], []).append(c)
+        self._apply_empty_state()
         self.apply_filter()
         self.status.set('共 %d 个频道 / %d 个类别' % (len(channels), len(self.groups)))
 
@@ -525,18 +589,27 @@ class App:
             if p.scheme.startswith('http'):
                 cmd.append('--http-header-fields=Origin: %s://%s' % (p.scheme, p.netloc))
         cmd.append(ch['url'])
+        
+        # 显示控制台窗口并打印启动命令
+        _show_console()
+        print('=== mpv 启动命令 ===')
+        print(' '.join(cmd))
+        print('======================')
+        
         if self.console_on:
             self.log.delete('1.0', 'end')
         q = queue.Queue()
         self.q = q
         try:
-            # 管道接管输出：不再弹黑色控制台窗口，播放信息显示在 UI 面板
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         text=True, encoding='utf-8', errors='replace', bufsize=1)
-            threading.Thread(target=self._read_output, args=(self.proc.stdout, q), daemon=True).start()
-            self._drain(q)
+            # 不捕获 stdout/stderr，让 mpv 直接输出到控制台窗口
+            # 这样用户能在控制台看到启动命令和 mpv 的实时日志
+            self.proc = subprocess.Popen(cmd)
             self.status.set('正在播放: %s%s' % (ch['name'], ' (字幕已开启)' if self.sub_on.get() else ''))
+            
+            # 播放开始后短暂延迟关闭控制台窗口
+            self.root.after(3000, _hide_console)
         except Exception as e:
+            _hide_console()
             messagebox.showerror('播放失败', str(e))
 
     def close(self):

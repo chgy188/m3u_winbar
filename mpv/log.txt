@@ -1,0 +1,6 @@
+[curl] HTTP error 403
+[curl] transfer failed: Failed writing received data to disk/application
+Failed to open http://stream.mcquack.net/257/index.m3u8.
+[ytdl_hook] [PYI-26100:ERROR] Could not create temporary directory!
+[ytdl_hook] youtube-dl failed: unexpected error occurred
+Exiting... (Errors when loading file)

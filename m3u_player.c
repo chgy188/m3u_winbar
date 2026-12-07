@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <math.h>
 
 #ifndef CP_ACP
 #define CP_ACP 0
@@ -35,8 +36,11 @@ int WINAPI WideCharToMultiByte(UINT, DWORD, const wchar_t *, int, char *, int, c
 #define ID_LOG 1013
 #define ID_SEARCH 1014
 #define ID_COPY 2001
+#define ID_COPYNAME 2002
 #define WM_APP_STATUS (WM_APP + 1)
 #define WM_APP_LOG (WM_APP + 2)
+#define WM_APP_PLAYFAIL (WM_APP + 3)
+#define WM_APP_LOADRESULT (WM_APP + 4)
 
 #define MPV_URL "https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-pc-windows-msvc.zip"
 #define UA_STR "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -86,6 +90,10 @@ int WINAPI WideCharToMultiByte(UINT, DWORD, const wchar_t *, int, char *, int, c
 #define DOCK_EDGE   6
 #define DOCK_TRIG   3
 #define TIMER_ID    1
+/* 空状态说明：无节目单时仅显示这两行，不显示任何子控件 */
+#define HINT_TEXT   L"请通过粘贴(Ctrl-V)直播源m3u链接或文件地址。\n\n" \
+                    L"Please paste (Ctrl-V) an m3u playlist URL or a local file path."
+#define HINT_DEFAULT L"Ctrl+V 粘贴 m3u 链接 · 鼠标移到屏幕左缘唤出"
 
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER 0x1501
@@ -162,7 +170,9 @@ static HBITMAP g_bmLed[3];
 static HICON g_iconBig = NULL, g_iconSmall = NULL;
 static HBITMAP g_bmLogo = NULL;
 static int dock_shown = 0, dock_x = 0, dock_ready = 0;
-static int hover_btn = 0, hover_cat = -1, hover_chan = -1, menu_open = 0, hover_close = 0;
+static int hover_btn = 0, hover_cat = -1, hover_chan = -1, menu_open = 0, hover_close = 0, hover_clear = 0;
+/* Ctrl+V 热键按需注册状态：只在停靠栏显示且焦点不在本应用输入框时生效 */
+static int hotkey_on = 0;
 /* 走马灯：当前 hover 行 + 滚动相位；mq_span=0 表示该行文本未超出，无需滚动 */
 static HWND mq_hwnd = NULL;
 static int  mq_item = -1, mq_span = 0, mq_phase = 0, mq_hold = 0;
@@ -174,12 +184,15 @@ static int group_sel = 0;
 static int *visible = NULL;
 static int nvisible = 0, capvis = 0;
 static int show_cat = 1, console_on = 0;
+static int has_content = 0;  /* 是否已加载内容 */
 static wchar_t filter[256] = L"";
 static int user_width = 0, auto_width = 0, setting_pos = 0;
 static HANDLE mpv_proc = NULL, mpv_pipe = NULL;
 static wchar_t base_url[1024] = L"";
 static wchar_t history[50][1024];
 static int nhistory = 0;
+/* 上次成功加载的源：持久化在 m3u_history.txt 首行的 #last= 标记里，不单独开文件 */
+static wchar_t last_src[2048] = L"";
 static char appdir[MAX_PATH];
 
 /* ---------- 小工具 ---------- */
@@ -204,7 +217,11 @@ static char *w2u8(const wchar_t *s) {
     return p;
 }
 static void get_text(HWND h, wchar_t *buf, int cap) { GetWindowTextW(h, buf, cap); }
-static void set_text(HWND h, const wchar_t *s) { SetWindowTextW(h, s); }
+static void set_text(HWND h, const wchar_t *s) {
+    SetWindowTextW(h, s);
+    /* 空状态下状态栏是隐藏控件，文案变化后需重画父窗口中的反馈行 */
+    if (!has_content && h == hStatus && hMain) InvalidateRect(hMain, NULL, FALSE);
+}
 /* 去掉 ComboBox 自动全选产生的亮蓝高亮块，保持银白主题干净 */
 static void clear_src_sel(void) {
     wchar_t t[2048]; get_text(hSrc, t, 2048);
@@ -226,6 +243,24 @@ static wchar_t *next_line(wchar_t **p) {
     return trim(s);
 }
 static int has_scheme(const wchar_t *s) { return wcsstr(s, L"://") != NULL; }
+/* 忽略大小写的子串查找（错误行收集与 m3u 校验共用） */
+static int wcsicmp_prefix(const wchar_t *s, const wchar_t *pre) {
+    for (; *pre; s++, pre++)
+        if (towlower((wint_t)*s) != towlower((wint_t)*pre)) return 0;
+    return 1;
+}
+static wchar_t *wcsistr(const wchar_t *hay, const wchar_t *needle) {
+    for (; *hay; hay++)
+        if (wcsicmp_prefix(hay, needle)) return (wchar_t *)hay;
+    return NULL;
+}
+static int looks_like_html(const wchar_t *s) {
+    static const wchar_t *tags[] = {L"<!doctype", L"<html", L"<head", L"<body",
+                                    L"<script", L"<iframe", L"<meta", NULL};
+    for (int i = 0; tags[i]; i++)
+        if (wcsistr(s, tags[i])) return 1;
+    return 0;
+}
 static int file_exists_w(const wchar_t *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
 static wchar_t w_lower(wchar_t c) { return (c >= L'A' && c <= L'Z') ? c + 32 : c; }
 /* 大小写不敏感的子串匹配：英文忽略大小写，中文按原字符比较 */
@@ -695,6 +730,12 @@ static void hist_write(void) {
     char path[MAX_PATH]; path_join(path, "m3u_history.txt");
     FILE *f = fopen(path, "w");
     if (!f) return;
+    /* 首行写上次源标记，历史条目随后；加载方按 # 前缀区分 */
+    if (last_src[0]) {
+        char *ls = w2u8(last_src);
+        fputs("#last=", f); fputs(ls, f); fputc('\n', f);
+        free(ls);
+    }
     for (int i = 0; i < nhistory; i++) {
         char *s = w2u8(history[i]);
         fputs(s, f); fputc('\n', f);
@@ -710,6 +751,13 @@ static void hist_load(void) {
     while (fgets(line, sizeof(line), f) && nhistory < 50) {
         line[strcspn(line, "\r\n")] = 0;
         if (!line[0]) continue;
+        if (strncmp(line, "#last=", 6) == 0) {          /* 上次源标记 */
+            wchar_t *w = u8(line + 6);
+            wcsncpy(last_src, w, 2047); last_src[2047] = 0;
+            free(w);
+            continue;
+        }
+        if (line[0] == '#') continue;                /* 其它注释行忽略 */
         wchar_t *w = u8(line);
         wcsncpy(history[nhistory], w, 1023);
         history[nhistory][1023] = 0;
@@ -745,6 +793,13 @@ static void hist_remove(const wchar_t *src) {
         hist_write();
         return;
     }
+}
+
+/* ---------- 上次加载的源（持久化在 m3u_history.txt 的 #last= 标记里） ---------- */
+static void last_save(const wchar_t *src) {
+    if (!src || !*src) return;
+    wcsncpy(last_src, src, 2047); last_src[2047] = 0;
+    hist_write();   /* 重写历史文件，顺带更新 #last= 标记 */
 }
 
 /* ---------- m3u 解析 ---------- */
@@ -958,7 +1013,25 @@ static void fill_lists(void) {
         set_text(hStatus, st);
     }
 }
+/* 依据 has_content / console_on 更新所有子控件可见性（不依赖 hMain，可在 WM_CREATE 中调用） */
+static void update_controls_visible(void) {
+    HWND main[] = {hSrc, hLoad, hCatBtn, hConBtn, hStatus, hSearch, hCatList, hChanList};
+    HWND con[]  = {hMpvLbl, hMpv, hUaLbl, hUa, hRefLbl, hRef, hSidLbl, hSid, hSub, hLog};
+    int show_con = has_content && console_on;
+    for (unsigned i = 0; i < sizeof(main) / sizeof(main[0]); i++)
+        ShowWindow(main[i], has_content ? SW_SHOW : SW_HIDE);
+    for (unsigned i = 0; i < sizeof(con) / sizeof(con[0]); i++)
+        ShowWindow(con[i], show_con ? SW_SHOW : SW_HIDE);
+}
 static void relayout(void) {
+    static int last_state = -1;
+    int state = (has_content ? 1 : 0) | (console_on ? 2 : 0) | (show_cat ? 4 : 0);
+    if (state != last_state) {
+        last_state = state;
+        update_controls_visible();
+        if (hMain) InvalidateRect(hMain, NULL, TRUE);
+    }
+    if (!has_content) return;   /* 空状态：不布局、不填充列表，父窗口只画说明文字 */
     RECT rc; GetClientRect(hMain, &rc);
     int w = rc.right, h = rc.bottom;
     if (!user_width) {
@@ -975,13 +1048,16 @@ static void relayout(void) {
     int top = LIST_TOP;
     int bottom = console_on ? h - 216 : h - 8;
     int bw = 44, gap = 4;
-    MoveWindow(hSrc, 8, ROW1_Y, w - 12 - 3 * (bw + gap), 24, TRUE);
+    /* ComboBox 的 MoveWindow 高度 = 编辑框 + 下拉列表总高度，压成 24 会让下拉列表
+       只剩几像素（看不到历史条目）。给足 200，可见的编辑框部分仍按字体自然高度显示。 */
+    MoveWindow(hSrc, 8, ROW1_Y, w - 12 - 3 * (bw + gap), 200, TRUE);
     MoveWindow(hLoad, w - 4 - 3 * (bw + gap), ROW1_Y, bw, 24, TRUE);
     MoveWindow(hCatBtn, w - 4 - 2 * (bw + gap), ROW1_Y, bw, 24, TRUE);
     MoveWindow(hConBtn, w - 4 - (bw + gap), ROW1_Y, bw, 24, TRUE);
-    MoveWindow(hStatus, 10, STATUS_Y, w - 20, 18, TRUE);
-    MoveWindow(hSearch, 30, SEARCH_Y, w - 38, 22, TRUE);
-    { HRGN sr = CreateRoundRectRgn(0, 0, w - 38, 22, 8, 8);
+    MoveWindow(hStatus, 10, STATUS_Y, w - 44, 18, TRUE);  /* 右端留 34px 给加载 spinner */
+    /* 搜索 EDIT 右端留 28px 条带给「一键清除 ×」（画在父窗口上） */
+    MoveWindow(hSearch, 30, SEARCH_Y, w - 58, 22, TRUE);
+    { HRGN sr = CreateRoundRectRgn(0, 0, w - 58, 22, 8, 8);
       SetWindowRgn(hSearch, sr, TRUE); }
     int lh = bottom - top; if (lh < 40) lh = 40;
     if (show_cat) {
@@ -1023,14 +1099,66 @@ static DWORD WINAPI pipe_thread(LPVOID p) {
     }
     return 0;
 }
+/* 最近错误行收集：播放失败弹窗直接显示，免去翻日志面板 */
+#define MAX_ERR_LINES 5
+static wchar_t err_lines[MAX_ERR_LINES][256];
+static int nerr = 0;
+static void record_error(const wchar_t *s) {
+    static const wchar_t *keys[] = {L"error", L"fail", L"cannot open", L"unable",
+                                    L"denied", L"forbidden", L"timeout", NULL};
+    int hit = 0;
+    for (int i = 0; keys[i]; i++) if (wcsistr(s, keys[i])) { hit = 1; break; }
+    if (!hit) return;
+    if (nerr && !wcscmp(err_lines[nerr - 1], s)) return;   /* 相邻重复只记一次 */
+    if (nerr < MAX_ERR_LINES) {
+        wcsncpy(err_lines[nerr], s, 255); err_lines[nerr][255] = 0; nerr++;
+    } else {
+        memmove(err_lines, err_lines[1], (MAX_ERR_LINES - 1) * sizeof(err_lines[0]));
+        wcsncpy(err_lines[MAX_ERR_LINES - 1], s, 255); err_lines[MAX_ERR_LINES - 1][255] = 0;
+    }
+}
 static void append_log(const wchar_t *s) {
+    record_error(s);
+    /* info 级别日志量大：接近 EDIT 控件 1MB 上限时丢掉前一半旧行 */
+    DWORD len = (DWORD)SendMessageW(hLog, WM_GETTEXTLENGTH, 0, 0);
+    if (len > 950000) {
+        int lines = (int)SendMessageW(hLog, EM_GETLINECOUNT, 0, 0);
+        DWORD idx = (DWORD)SendMessageW(hLog, EM_LINEINDEX, lines / 2, 0);
+        SendMessageW(hLog, EM_SETSEL, 0, idx);
+        SendMessageW(hLog, EM_REPLACESEL, FALSE, (LPARAM)L"");
+    }
     SendMessageW(hLog, EM_SETSEL, -1, -1);
     SendMessageW(hLog, EM_REPLACESEL, FALSE, (LPARAM)s);
     SendMessageW(hLog, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
     free((void *)s);
 }
+
+/* mpv 退出监控：非零退出码 = 播放失败，通知 UI 弹窗显示错误行 */
+static DWORD WINAPI exit_watch(LPVOID p) {
+    HANDLE h = (HANDLE)p;
+    WaitForSingleObject(h, INFINITE);
+    DWORD code = 0; GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    if (code != 0) PostMessageW(hMain, WM_APP_PLAYFAIL, (WPARAM)code, 0);
+    return 0;
+}
+
+/* 关闭可能还停在屏幕上的"播放失败"弹窗：点新频道时自动消失，不用手动点 */
+static BOOL CALLBACK close_fail_box_cb(HWND w, LPARAM lp) {
+    wchar_t cls[16], title[64];
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    GetClassNameW(w, cls, 16);
+    if (wcscmp(cls, L"#32770")) return TRUE;   /* 只看对话框类窗口 */
+    GetWindowTextW(w, title, 64);
+    if (!wcscmp(title, L"播放失败")) { PostMessageW(w, WM_CLOSE, 0, 0); return FALSE; }
+    return TRUE;
+}
+
 static void play_channel(int idx) {
     if (idx < 0 || idx >= nch) return;
+    EnumThreadWindows(GetCurrentThreadId(), close_fail_box_cb, 0);
     if (mpv_proc) { TerminateProcess(mpv_proc, 0); CloseHandle(mpv_proc); mpv_proc = NULL; }
     if (mpv_pipe) { CloseHandle(mpv_pipe); mpv_pipe = NULL; }
     wchar_t exe[1024], ua[1024], ref[1024], sid[64], url[2048];
@@ -1041,7 +1169,7 @@ static void play_channel(int idx) {
     wcscpy(url, chs[idx].url);
     wchar_t cmd[8192];
     int vis = SendMessageW(hSub, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
-    swprintf(cmd, L"\"%ls\" --sub-auto=all --sid=%ls --sub-visibility=%ls --user-agent=\"%ls\"",
+    swprintf(cmd, L"\"%ls\" --msg-level=all=info --sub-auto=all --sid=%ls --sub-visibility=%ls --user-agent=\"%ls\"",
              exe, sid, vis ? L"yes" : L"no", ua);
     if (ref[0]) {
         wchar_t tmp[2048]; swprintf(tmp, L"%ls --referrer=\"%ls\"", cmd, ref);
@@ -1058,6 +1186,7 @@ static void play_channel(int idx) {
         }
     }
     wchar_t tmp3[4096]; swprintf(tmp3, L"%ls \"%ls\"", cmd, url); wcscpy(cmd, tmp3);
+
     SECURITY_ATTRIBUTES sa; memset(&sa, 0, sizeof(sa)); sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
     HANDLE rd, wr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return;
@@ -1065,55 +1194,113 @@ static void play_channel(int idx) {
     memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = NULL;
+    /* mpv 输出走管道进日志面板（详细级别 all=info，接近 ffplay 的输出量） */
     if (CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         mpv_proc = pi.hProcess; CloseHandle(pi.hThread);
         mpv_pipe = rd;
         CloseHandle(wr);
         CreateThread(NULL, 0, pipe_thread, rd, 0, NULL);
+        { HANDLE wh = NULL;
+          if (DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &wh, 0, FALSE, DUPLICATE_SAME_ACCESS))
+              CreateThread(NULL, 0, exit_watch, wh, 0, NULL); }
+        set_text(hLog, L"");                    /* 每次播放重新记录日志 */
+        nerr = 0;
+        append_log(dupw(cmd));                  /* 启动命令也打进日志便于排查 */
         wchar_t st[1024]; swprintf(st, L"正在播放: %ls%ls", chs[idx].name, vis ? L" (字幕已开启)" : L"");
         set_text(hStatus, st);
-    } else { CloseHandle(rd); CloseHandle(wr); set_text(hStatus, L"播放失败：未找到 mpv"); }
+    } else {
+        CloseHandle(rd); CloseHandle(wr);
+        set_text(hStatus, L"播放失败：未找到 mpv");
+    }
 }
 
-/* ---------- 加载源 ---------- */
+/* ---------- m3u 内容校验 ----------
+   只解析语法正确的 m3u：含 #EXTM3U 头（忽略大小写、允许 BOM），
+   或无头的简单列表（非空行必须是 # 指令或带 :// 的频道地址，且至少一行地址）。
+   网页与任意文本一律拒绝。 */
+static int is_valid_m3u(const wchar_t *text) {
+    while (*text == 0xFEFF) text++;              /* 跳过 UTF-8 BOM 解码残留 */
+    if (wcsistr(text, L"#extm3u")) return 1;     /* 标准 m3u 头 */
+    if (looks_like_html(text)) return 0;         /* 网页内容 */
+    int urls = 0;
+    wchar_t *t = dupw(text), *p = t, *line;
+    while ((line = next_line(&p)) != NULL) {
+        if (!*line) continue;
+        if (*line == L'#') continue;             /* EXT 指令 / 注释 */
+        if (!has_scheme(line)) { free(t); return 0; }  /* 非 URL 行：不是 m3u */
+        urls++;
+    }
+    free(t);
+    return urls > 0;
+}
+
+/* ---------- 加载源（后台线程：curl 下载不再冻结 UI，加载中画 spinner） ---------- */
+/* 加载中的全局状态：dock_tick 60ms 推进 spin_phase 驱动旋转动画 */
+static volatile int loading = 0;
+static int spin_phase = 0;
+
+/* worker 传参：UA 必须在主线程读取控件后再带入 */
+typedef struct { wchar_t *src; wchar_t *ua; } LoadArg;
+/* worker 回传：整体堆分配，主线程处理后逐项释放 */
+typedef struct {
+    wchar_t *src, *data, *base;
+    int ok;      /* 数据有效且是合法 m3u */
+    int html;    /* 内容像网页（用于错误文案） */
+    int err;     /* 0=网络失败 1=读取失败 2=文件不存在 3=内容无效 */
+    int is_url;  /* 成功后按 URL 推导 Referer */
+} LoadResult;
+
+static DWORD WINAPI load_thread(LPVOID p) {
+    LoadArg *a = (LoadArg *)p;
+    LoadResult *r = (LoadResult *)calloc(1, sizeof(LoadResult));
+    wchar_t *src = a->src;
+    if (!r) { free(a->ua); free(a); free(src); return 0; }
+    r->src = src;
+    wchar_t *data = NULL; int len = 0;
+    if (has_scheme(src)) {
+        r->is_url = 1;
+        wchar_t tmp[MAX_PATH]; swprintf(tmp, L"%ls\\_m3u_tmp.txt", u8(appdir));
+        wchar_t cmd[4096];
+        swprintf(cmd, L"C:\\Windows\\System32\\curl.exe -sSL -A \"%ls\" -o \"%ls\" \"%ls\"", a->ua, tmp, src);
+        if (!run_hidden(cmd)) r->err = 0;
+        else {
+            unsigned char *b = read_all(tmp, &len);
+            if (!b) r->err = 1;
+            else { data = decode_bytes(b, len); free(b); }
+        }
+    } else {
+        unsigned char *b = read_all(src, &len);
+        if (!b) r->err = 2;
+        else {
+            data = decode_bytes(b, len); free(b);
+            wchar_t dir[2048]; wcscpy(dir, src);
+            wchar_t *sl = wcsrchr(dir, L'\\'); if (sl) sl[1] = 0;
+            r->base = dupw(dir);
+        }
+    }
+    if (data) {
+        if (is_valid_m3u(data)) { r->data = data; r->ok = 1; }
+        else { r->html = looks_like_html(data); r->err = 3; free(data); }
+    }
+    free(a->ua); free(a);
+    PostMessageW(hMain, WM_APP_LOADRESULT, 0, (LPARAM)r);
+    return 0;
+}
+
 static void load_source(void) {
     wchar_t src[2048]; get_text(hSrc, src, 2048);
     trim(src);
     if (!src[0]) return;
-    wchar_t tmp[MAX_PATH]; swprintf(tmp, L"%ls\\_m3u_tmp.txt", u8(appdir));
-    wchar_t *data = NULL; const wchar_t *base = NULL;
-    if (has_scheme(src)) {
-        wchar_t cmd[4096];
-        wchar_t ua[1024]; get_text(hUa, ua, 1024); if (!ua[0]) MultiByteToWideChar(CP_UTF8, 0, UA_STR, -1, ua, 1024);
-        swprintf(cmd, L"C:\\Windows\\System32\\curl.exe -sSL -A \"%ls\" -o \"%ls\" \"%ls\"", ua, tmp, src);
-        if (!run_hidden(cmd)) { set_text(hStatus, L"加载失败：网络请求失败"); hist_remove(src); return; }
-        int len = 0; unsigned char *b = read_all(tmp, &len);
-        if (!b) { set_text(hStatus, L"加载失败：读取失败"); hist_remove(src); return; }
-        data = decode_bytes(b, len); free(b); base = src;
-        { const wchar_t *p = wcsstr(src, L"://");
-          if (p) {
-              const wchar_t *sl = wcschr(p + 3, L'/');
-              wchar_t ref[1024];
-              if (sl) { int n = (int)(sl - src + 1); if (n > 1023) n = 1023; wcsncpy(ref, src, n); ref[n] = 0; }
-              else swprintf(ref, L"%ls/", src);
-              set_text(hRef, ref);
-          } }
-    } else {
-        int len = 0; unsigned char *b = read_all(src, &len);
-        if (!b) { set_text(hStatus, L"加载失败：文件不存在或地址无效"); hist_remove(src); return; }
-        data = decode_bytes(b, len); free(b);
-        wchar_t dir[2048]; wcscpy(dir, src);
-        wchar_t *sl = wcsrchr(dir, L'\\'); if (sl) sl[1] = 0;
-        base = dir;
-    }
-    wcsncpy(base_url, base, 1023); base_url[1023] = 0;
-    parse_m3u(data, base); free(data);
-    if (nch > 0) {
-        hist_add(src);
-        wchar_t st[256]; swprintf(st, L"共 %d 个频道 / %d 个类别", nch, ngroup); set_text(hStatus, st);
-    } else { hist_remove(src); set_text(hStatus, L"解析失败：无频道，已从历史移除"); }
-    relayout();
-    clear_src_sel();
+    if (loading) { set_text(hStatus, L"正在加载中，请稍候…"); return; }
+    loading = 1;
+    wchar_t st[2100]; swprintf(st, L"正在加载：%.40ls…", src); set_text(hStatus, st);
+    wchar_t ua[1024]; get_text(hUa, ua, 1024); if (!ua[0]) MultiByteToWideChar(CP_UTF8, 0, UA_STR, -1, ua, 1024);
+    LoadArg *a = (LoadArg *)malloc(sizeof(LoadArg));
+    if (!a) { loading = 0; set_text(hStatus, L"加载失败：内存不足"); return; }
+    a->src = dupw(src); a->ua = dupw(ua);
+    if (!a->src || !a->ua) { free(a->src); free(a->ua); free(a); loading = 0; set_text(hStatus, L"加载失败：内存不足"); return; }
+    CreateThread(NULL, 0, load_thread, a, 0, NULL);
+    InvalidateRect(hMain, NULL, FALSE);   /* 立即画出 spinner */
 }
 static void paste_clipboard(void) {
     if (!OpenClipboard(hMain)) return;
@@ -1130,7 +1317,16 @@ static void paste_clipboard(void) {
         if (wcsstr(full, L"#EXTM3U")) {
             set_text(hSrc, L"(剪贴板内容)");
             parse_m3u(full, NULL);
-            wchar_t st[256]; swprintf(st, L"共 %d 个频道 / %d 个类别", nch, ngroup); set_text(hStatus, st);
+            has_content = (nch > 0);
+            if (nch > 0) {
+                wchar_t st[256]; swprintf(st, L"共 %d 个频道 / %d 个类别", nch, ngroup); set_text(hStatus, st);
+                /* 粘贴的文本没有可复载的地址：把内容缓存为文件，下次启动按文件还原 */
+                char cp[MAX_PATH]; path_join(cp, "_m3u_last.m3u");
+                FILE *cf = fopen(cp, "wb");
+                if (cf) { char *u8s = w2u8(full); fputs(u8s, cf); free(u8s); fclose(cf);
+                    wchar_t wpath[2048]; MultiByteToWideChar(CP_UTF8, 0, cp, -1, wpath, 2048);
+                    last_save(wpath); }
+            } else set_text(hStatus, L"解析失败：无频道");
             relayout();
         } else {
             set_text(hSrc, first);
@@ -1151,6 +1347,24 @@ static void mq_invalidate_row(HWND lb, int idx) {
 }
 static void dock_tick(void) {
     POINT p;
+    /* Ctrl+V 热键按需注册：停靠栏显示时才截获，隐藏时立即释放给系统，
+       焦点在本应用输入框（地址/搜索/UA 等）时也不截获，保证框内正常粘贴 */
+    { int editing = 0;
+      HWND f = GetFocus();
+      if (f) editing = (f == hSearch || f == hSrc || f == hUa || f == hRef || f == hSid || f == hMpv || f == hLog);
+      int want = dock_shown && !editing;
+      if (want != hotkey_on) {
+          if (want) hotkey_on = RegisterHotKey(hMain, 1, MOD_CONTROL, 'V') ? 1 : 0;
+          else { UnregisterHotKey(hMain, 1); hotkey_on = 0; }
+      }
+    }
+    /* 加载中 spinner：先于鼠标逻辑推进动画并只重绘状态行右端的小区域 */
+    if (loading) {
+        spin_phase++;
+        RECT cr2; GetClientRect(hMain, &cr2);
+        RECT sr = {cr2.right - 34, STATUS_Y, cr2.right, STATUS_Y + 18};
+        InvalidateRect(hMain, &sr, FALSE);
+    }
     if (!GetCursorPos(&p)) return;
     RECT wr; GetWindowRect(hMain, &wr);
     int ww = wr.right - wr.left;
@@ -1177,7 +1391,14 @@ static void dock_tick(void) {
       RECT cr; GetClientRect(hMain, &cr);
       int lx = p.x - org.x, ly = p.y - org.y;
       int hc = (lx >= cr.right - 28 && lx <= cr.right - 6 && ly >= 4 && ly <= HEADER_H - 4);
-      if (hc != hover_close) { hover_close = hc; InvalidateRect(hMain, NULL, FALSE); } }
+      if (hc != hover_close) { hover_close = hc; InvalidateRect(hMain, NULL, FALSE); }
+      /* 搜索栏清除 × hover：只重绘小条带，避免闪烁 */
+      { int hv2 = (has_content && filter[0] &&
+                   lx >= cr.right - 26 && lx <= cr.right - 12 &&
+                   ly >= SEARCH_Y + 3 && ly <= SEARCH_Y + 21);
+        if (hv2 != hover_clear) { hover_clear = hv2;
+            RECT sr2 = {cr.right - 28, SEARCH_Y, cr.right - 10, SEARCH_Y + 24};
+            InvalidateRect(hMain, &sr2, FALSE); } } }
     /* 按钮 hover */
     int nh = 0;
     HWND btns[3] = {hLoad, hCatBtn, hConBtn};
@@ -1217,6 +1438,16 @@ static void dock_tick(void) {
             mq_invalidate_row(mq_hwnd, mq_item);
         }
     }
+}
+
+/* 复制任意文本到剪贴板（CF_UNICODETEXT） */
+static void copy_text_to_clipboard(HWND h, const wchar_t *s) {
+    if (!OpenClipboard(h)) return;
+    EmptyClipboard();
+    size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
+    HGLOBAL gm = GlobalAlloc(GMEM_MOVEABLE, n);
+    if (gm) { memcpy(GlobalLock(gm), s, n); GlobalUnlock(gm); SetClipboardData(CF_UNICODETEXT, gm); }
+    CloseClipboard();
 }
 
 /* ---------- 窗口过程 ---------- */
@@ -1267,6 +1498,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* 两个 LED 屏用等宽点阵字体，中文自动回退到雅黑 */
         SendMessageW(hCatList, WM_SETFONT, (WPARAM)g_font_led, TRUE);
         SendMessageW(hChanList, WM_SETFONT, (WPARAM)g_font_led, TRUE);
+        SendMessageW(hLog, EM_SETLIMITTEXT, 1 << 20, 0);   /* 日志面板容量提到 1MB，配合 append_log 裁剪 */
         SendMessageW(hSub, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(hSearch, EM_SETCUEBANNER, TRUE, (LPARAM)L"过滤当前频道列表…");
         SendMessageW(hSearch, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(6, 4));
@@ -1283,8 +1515,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 fclose(f);
             }
         }
-        RegisterHotKey(h, 1, MOD_CONTROL, 'V');
+        /* Ctrl+V 热键不再全局常驻：dock_tick 按需动态注册/注销，避免拦截其它应用的粘贴 */
         SetTimer(h, TIMER_ID, 60, NULL);
+        /* 启动无节目单：隐藏全部子控件，父窗口只留中英文说明 */
+        update_controls_visible();
     }
     return 0;
     case WM_ERASEBKGND:
@@ -1319,30 +1553,74 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         RECT tr = {38, 0, rc.right - 32, HEADER_H};
         DrawTextW(dc, L"m3u 播放器", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, of);
-        /* 圆角输入凹槽：银色外框 + 白色内芯（搜索框自身也做了圆角裁剪） */
-        { RECT well = {28, SEARCH_Y - 2, rc.right - 6, SEARCH_Y + 24};
-          round_box(dc, well, 10, C_METAL_SH, C_WHITE);
-          HPEN wp = CreatePen(PS_SOLID, 1, C_METAL_DK);
-          HGDIOBJ wpo = SelectObject(dc, wp);
-          MoveToEx(dc, well.left + 9, well.top + 1, NULL); LineTo(dc, well.right - 9, well.top + 1);
-          SelectObject(dc, wpo); DeleteObject(wp); }
-        /* LED 显示屏的金属圆角外框：画在列表外 3px，屏内由列表自绘覆盖 */
-        { RECT c2; child_client_rect(hChanList, h, &c2);
-          RECT b2 = {c2.left - 3, c2.top - 3, c2.right + 3, c2.bottom + 3};
-          if (show_cat) {
-              RECT c1; child_client_rect(hCatList, h, &c1);
-              RECT b1 = {c1.left - 3, c1.top - 3, c1.right + 3, c1.bottom + 3};
-              led_bezel(dc, b1);
-          }
-          led_bezel(dc, b2); }
-        /* 过滤栏左侧放大镜：画在 EDIT 外的父窗口上，不会被子控件覆盖 */
-        { int cx = 17, cy = SEARCH_Y + 11;
-          HPEN sp = CreatePen(PS_SOLID, 2, C_METAL_DK);
-          HGDIOBJ spo = SelectObject(dc, sp);
-          HGDIOBJ sbo = SelectObject(dc, GetStockObject(NULL_BRUSH));
-          Ellipse(dc, cx - 5, cy - 5, cx + 5, cy + 5);
-          MoveToEx(dc, cx + 4, cy + 4, NULL); LineTo(dc, cx + 8, cy + 8);
-          SelectObject(dc, sbo); SelectObject(dc, spo); DeleteObject(sp); }
+        if (has_content) {
+            /* 圆角输入凹槽：银色外框 + 白色内芯（搜索框自身也做了圆角裁剪） */
+            { RECT well = {28, SEARCH_Y - 2, rc.right - 6, SEARCH_Y + 24};
+              round_box(dc, well, 10, C_METAL_SH, C_WHITE);
+              HPEN wp = CreatePen(PS_SOLID, 1, C_METAL_DK);
+              HGDIOBJ wpo = SelectObject(dc, wp);
+              MoveToEx(dc, well.left + 9, well.top + 1, NULL); LineTo(dc, well.right - 9, well.top + 1);
+              SelectObject(dc, wpo); DeleteObject(wp); }
+            /* LED 显示屏的金属圆角外框：画在列表外 3px，屏内由列表自绘覆盖 */
+            { RECT c2; child_client_rect(hChanList, h, &c2);
+              RECT b2 = {c2.left - 3, c2.top - 3, c2.right + 3, c2.bottom + 3};
+              if (show_cat) {
+                  RECT c1; child_client_rect(hCatList, h, &c1);
+                  RECT b1 = {c1.left - 3, c1.top - 3, c1.right + 3, c1.bottom + 3};
+                  led_bezel(dc, b1);
+              }
+              led_bezel(dc, b2); }
+            /* 过滤栏左侧放大镜：画在 EDIT 外的父窗口上，不会被子控件覆盖 */
+            { int cx = 17, cy = SEARCH_Y + 11;
+              HPEN sp = CreatePen(PS_SOLID, 2, C_METAL_DK);
+              HGDIOBJ spo = SelectObject(dc, sp);
+              HGDIOBJ sbo = SelectObject(dc, GetStockObject(NULL_BRUSH));
+              Ellipse(dc, cx - 5, cy - 5, cx + 5, cy + 5);
+              MoveToEx(dc, cx + 4, cy + 4, NULL); LineTo(dc, cx + 8, cy + 8);
+              SelectObject(dc, sbo); SelectObject(dc, spo); DeleteObject(sp); }
+            /* 搜索栏一键清除 ×：有过滤词时显示在凹槽右端，hover 加亮 */
+            if (filter[0]) {
+                int cx2 = rc.right - 19, cy2 = SEARCH_Y + 11, d2 = 4;
+                HPEN xp = CreatePen(PS_SOLID, 2, hover_clear ? C_TEXT : C_MUTED);
+                HGDIOBJ xpo = SelectObject(dc, xp);
+                MoveToEx(dc, cx2 - d2, cy2 - d2, NULL); LineTo(dc, cx2 + d2, cy2 + d2);
+                MoveToEx(dc, cx2 + d2, cy2 - d2, NULL); LineTo(dc, cx2 - d2, cy2 + d2);
+                SelectObject(dc, xpo); DeleteObject(xp);
+            }
+        } else {
+            /* 空状态：隐藏全部子控件，父窗口仅自绘中英文说明，垂直居中于内容区 */
+            HFONT hf = (HFONT)SelectObject(dc, g_font_bold);
+            SetBkMode(dc, TRANSPARENT);
+            RECT calc = {16, 0, rc.right - 16, 0};
+            DrawTextW(dc, HINT_TEXT, -1, &calc, DT_CALCRECT | DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+            int th = calc.bottom - calc.top;
+            int y = HEADER_H + (rc.bottom - HEADER_H - th) / 2;
+            if (y < HEADER_H + 16) y = HEADER_H + 16;
+            RECT ht = {16, y, rc.right - 16, rc.bottom};
+            SetTextColor(dc, C_TEXT);
+            DrawTextW(dc, HINT_TEXT, -1, &ht, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+            /* 操作反馈（加载失败 / mpv 下载进度）附一行淡色小字，不算控件 */
+            wchar_t st[512]; get_text(hStatus, st, 512);
+            if (st[0] && wcscmp(st, HINT_DEFAULT) != 0) {
+                HFONT sf = (HFONT)SelectObject(dc, g_font);
+                RECT sr = {16, y + th + 14, rc.right - 34, rc.bottom};
+                SetTextColor(dc, C_MUTED);
+                DrawTextW(dc, st, -1, &sr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+                SelectObject(dc, sf);
+            }
+            SelectObject(dc, hf);
+        }
+        /* 加载中：状态行右端的旋转圆弧 spinner（后台下载 UI 不冻结，动画由 dock_tick 驱动） */
+        if (loading) {
+            int cx = rc.right - 20, cy = STATUS_Y + 9, rr = 7;
+            double a0 = spin_phase * 0.7;
+            HPEN lpn = CreatePen(PS_SOLID, 2, C_TEXT);
+            HGDIOBJ opn = SelectObject(dc, lpn);
+            Arc(dc, cx - rr, cy - rr, cx + rr, cy + rr,
+                (int)(cx + rr * cos(a0)), (int)(cy - rr * sin(a0)),
+                (int)(cx + rr * cos(a0 + 4.4)), (int)(cy - rr * sin(a0 + 4.4)));
+            SelectObject(dc, opn); DeleteObject(lpn);
+        }
         /* 关闭按钮：与顶部按钮同款 3D 圆球胶囊 */
         RECT cb = {rc.right - 26, 6, rc.right - 8, HEADER_H - 6};
         if (hover_close) pill3d(dc, cb, 8,
@@ -1401,6 +1679,64 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         set_text(hStatus, (wchar_t *)lp); free((void *)lp); return 0;
     case WM_APP_LOG:
         append_log((wchar_t *)lp); return 0;
+    case WM_APP_PLAYFAIL: {
+        /* 播放失败弹窗：退出码 + 最近捕获的错误行，免去手动翻日志 */
+        wchar_t box[1600];
+        int n = swprintf(box, L"播放失败（mpv 退出码 %lu）", (unsigned long)wp);
+        if (nerr == 0)
+            n += swprintf(box + n, L"\n\n未捕获到明确的错误行，点「日志」查看完整输出");
+        else
+            for (int i = 0; i < nerr && n < 1400; i++)
+                n += swprintf(box + n, L"\n%ls", err_lines[i]);
+        nerr = 0;
+        wchar_t st[128]; swprintf(st, L"播放失败（退出码 %lu）", (unsigned long)wp);
+        set_text(hStatus, st);
+        /* owner 置空成非模态：主窗口保持可用，点新频道即自动关掉本弹窗 */
+        MessageBoxW(NULL, box, L"播放失败", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        return 0;
+    }
+    case WM_APP_LOADRESULT: {
+        /* 后台加载完成：错误走历史移除 + 状态提示；成功才解析并恢复界面 */
+        LoadResult *r = (LoadResult *)lp;
+        loading = 0;
+        InvalidateRect(hMain, NULL, FALSE);   /* 撤掉 spinner */
+        wchar_t *src = r->src;
+        if (!r->ok) {
+            switch (r->err) {
+            case 0: set_text(hStatus, L"加载失败：网络请求失败"); break;
+            case 1: set_text(hStatus, L"加载失败：读取失败"); break;
+            case 2: set_text(hStatus, L"加载失败：文件不存在或地址无效"); break;
+            default: set_text(hStatus, r->html ? L"加载失败：地址返回的是网页，不是 m3u 播放列表"
+                                               : L"加载失败：不是有效的 m3u 内容（需 #EXTM3U 头或频道地址列表）"); break;
+            }
+            hist_remove(src);
+        } else {
+            const wchar_t *base = r->is_url ? (const wchar_t *)r->src : (const wchar_t *)r->base;
+            wcsncpy(base_url, base, 1023); base_url[1023] = 0;
+            parse_m3u(r->data, base);
+            has_content = (nch > 0);
+            if (nch > 0) {
+                hist_add(src);
+                last_save(src);   /* 记住本次成功加载的源，下次启动优先恢复它 */
+                wchar_t st[256]; swprintf(st, L"共 %d 个频道 / %d 个类别", nch, ngroup); set_text(hStatus, st);
+            } else { hist_remove(src); set_text(hStatus, L"解析失败：无频道，已从历史移除"); }
+            /* URL 加载成功后按同源推导 Referer（原逻辑在 worker，移回主线程操作控件） */
+            if (r->is_url) {
+                const wchar_t *p = wcsstr(src, L"://");
+                if (p) {
+                    const wchar_t *sl = wcschr(p + 3, L'/');
+                    wchar_t ref[1024];
+                    if (sl) { int n = (int)(sl - src + 1); if (n > 1023) n = 1023; wcsncpy(ref, src, n); ref[n] = 0; }
+                    else swprintf(ref, L"%ls/", src);
+                    set_text(hRef, ref);
+                }
+            }
+            relayout();
+            clear_src_sel();
+        }
+        free(r->data); free(r->base); free(r->src); free(r);
+        return 0;
+    }
     case WM_HOTKEY:
         paste_clipboard(); return 0;
     case WM_TIMER:
@@ -1411,6 +1747,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         RECT cr; GetClientRect(h, &cr);
         if (x >= cr.right - 28 && x <= cr.right - 6 && y >= 4 && y <= HEADER_H - 4)
             PostMessageW(h, WM_CLOSE, 0, 0);
+        /* 搜索栏一键清除 ×：清空过滤词并刷新列表（EN_CHANGE 自动触发 fill_lists） */
+        else if (has_content && filter[0] &&
+                 x >= cr.right - 26 && x <= cr.right - 12 &&
+                 y >= SEARCH_Y + 3 && y <= SEARCH_Y + 21) {
+            set_text(hSearch, L"");
+            InvalidateRect(hMain, NULL, FALSE);
+        }
         return 0;
     }
     case WM_COMMAND:
@@ -1420,6 +1763,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 get_text(hSearch, filter, 256);
                 trim(filter);
                 fill_lists();
+                /* 过滤词空↔非空切换时 × 显隐，重绘清除按钮条带 */
+                { RECT sr2; GetClientRect(hMain, &sr2);
+                  RECT strip = {sr2.right - 28, SEARCH_Y, sr2.right - 10, SEARCH_Y + 24};
+                  InvalidateRect(hMain, &strip, FALSE); }
+                hover_clear = 0;
             }
             break;
         case ID_LOAD: load_source(); break;
@@ -1438,17 +1786,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             relayout(); break;
         case ID_COPY: {
             int idx = (int)SendMessageW(hChanList, LB_GETCURSEL, 0, 0);
-            if (idx >= 0 && idx < nvisible) {
-                int ci = visible[idx];
-                if (OpenClipboard(h)) {
-                    EmptyClipboard();
-                    size_t n = (wcslen(chs[ci].url) + 1) * sizeof(wchar_t);
-                    HGLOBAL gm = GlobalAlloc(GMEM_MOVEABLE, n);
-                    memcpy(GlobalLock(gm), chs[ci].url, n); GlobalUnlock(gm);
-                    SetClipboardData(CF_UNICODETEXT, gm); CloseClipboard();
-                    set_text(hStatus, L"已复制播放地址");
-                }
-            }
+            if (idx >= 0 && idx < nvisible) copy_text_to_clipboard(h, chs[visible[idx]].url), set_text(hStatus, L"已复制播放地址");
+            break;
+        }
+        case ID_COPYNAME: {
+            int idx = (int)SendMessageW(hChanList, LB_GETCURSEL, 0, 0);
+            if (idx >= 0 && idx < nvisible) copy_text_to_clipboard(h, chs[visible[idx]].name), set_text(hStatus, L"已复制频道名称");
             break;
         }
         case ID_CATLIST:
@@ -1475,6 +1818,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 SendMessageW(hChanList, LB_SETCURSEL, idx, 0);
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, ID_COPY, L"复制播放地址");
+                AppendMenuW(m, MF_STRING, ID_COPYNAME, L"复制频道名称");
                 menu_open = 1;
                 TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
                 menu_open = 0;
@@ -1491,7 +1835,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         relayout(); return 0;
     case WM_DESTROY:
         KillTimer(h, TIMER_ID);
-        UnregisterHotKey(h, 1);
+        if (hotkey_on) UnregisterHotKey(h, 1);
         if (mpv_proc) TerminateProcess(mpv_proc, 0);
         PostQuitMessage(0); return 0;
     }
@@ -1520,7 +1864,30 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, wchar_t *cmd, int show) {
         set_text(hStatus, L"未检测到 mpv，正在自动下载最小环境…");
         CreateThread(NULL, 0, download_mpv_thread, NULL, 0, NULL);
     } else set_text(hMpv, mpv);
-    if (nhistory) load_source();
+    /* 启动恢复：优先加载上次退出时实际加载的源（m3u_history.txt 的 #last= 标记），
+       而不是历史最近一条（如上次是粘贴文本，历史里不会有） */
+    if (last_src[0]) {
+        if (wcsstr(last_src, L"_m3u_last.m3u") && !has_scheme(last_src)) {
+            /* 上次是粘贴的 m3u 文本：直接读缓存文件解析，不进历史、不写历史 */
+            int len = 0; unsigned char *b = read_all(last_src, &len);
+            if (b) {
+                wchar_t *data = decode_bytes(b, len); free(b);
+                if (data) {
+                    if (is_valid_m3u(data)) {
+                        parse_m3u(data, NULL);
+                        has_content = (nch > 0);
+                        if (nch > 0) { wchar_t st[256]; swprintf(st, L"共 %d 个频道 / %d 个类别", nch, ngroup); set_text(hStatus, st); }
+                        relayout();
+                    }
+                    free(data);
+                }
+            }
+        } else {
+            set_text(hSrc, last_src);
+            load_source();   /* URL/文件路径：走正常后台加载，历史里已有则自动去重置顶 */
+        }
+    }
+    /* 没有恢复标记时保持空状态说明页，不再自动加载历史最近一条 */
     /* 启动即停靠隐藏：只露最右侧几像素彩色边条 */
     SetWindowPos(hMain, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     RECT wr; GetWindowRect(hMain, &wr);
