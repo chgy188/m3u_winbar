@@ -160,10 +160,12 @@
 仓库内置 TinyCC 0.9.27（含运行时依赖 `libtcc.dll`），在 Windows 上执行：
 
 ```
-_tcc\tcc\tcc.exe -o m3u_player.exe m3u_player.c
+_tcc\tcc\tcc.exe -o m3u_player.exe m3u_player.c app_icon.res
 ```
 
-推送 `v*` 标签会由 GitHub Actions 自动编译并发布 Release，附件为 `m3u_player.exe`、`m3u_player.c`、`m3u_player.pyw`。
+`app_icon.res` 是已编译好的影视图标资源（资源 ID 1），直接链接即可让 exe 显示影视图标。若修改了图标：用 `python make_icon.py` 重新生成 `app_icon.ico`，再用 `windres -i app_icon.rc -O coff -o app_icon.res` 重编资源。
+
+推送 `v*` 标签会由 GitHub Actions 自动编译并发布 Release，附件为 `m3u_player.exe`、`m3u_player.c`、`m3u_player.pyw` 及图标资源文件。
 
 仓库另附 `m3u_player.pyw`，是同功能的 Python / tkinter 版本，需要本机 Python 3 与 mpv。
 

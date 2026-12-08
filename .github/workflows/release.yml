@@ -25,7 +25,8 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path .\_tcc\tcc\libtcc.dll)) { throw "libtcc.dll missing (tcc.exe depends on it)" }
-          & .\_tcc\tcc\tcc.exe -o m3u_player.exe m3u_player.c
+          if (-not (Test-Path .\app_icon.res)) { throw "app_icon.res missing (embedded movie icon)" }
+          & .\_tcc\tcc\tcc.exe -o m3u_player.exe m3u_player.c app_icon.res
           if ($LASTEXITCODE -ne 0) { throw "tcc build failed with exit code $LASTEXITCODE" }
 
       - name: Verify artifact
@@ -46,3 +47,7 @@ jobs:
             m3u_player.exe
             m3u_player.c
             m3u_player.pyw
+            app_icon.ico
+            app_icon.rc
+            app_icon.res
+            make_icon.py
