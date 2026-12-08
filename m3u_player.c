@@ -1293,7 +1293,7 @@ static void play_channel(int idx) {
     wcscpy(url, chs[idx].url);
     wchar_t cmd[8192];
     int vis = SendMessageW(hSub, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
-    swprintf(cmd, L"\"%ls\" --msg-level=all=info --sub-auto=all --sid=%ls --sub-visibility=%ls --user-agent=\"%ls\"",
+    swprintf(cmd, L"\"%ls\" --no-border --msg-level=all=info --sub-auto=all --sid=%ls --sub-visibility=%ls --user-agent=\"%ls\"",
              exe, sid, vis ? L"yes" : L"no", ua);
     if (ref[0]) {
         wchar_t tmp[2048]; swprintf(tmp, L"%ls --referrer=\"%ls\"", cmd, ref);
