@@ -8,6 +8,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <math.h>
+#include <stdarg.h>
 
 #ifndef CP_ACP
 #define CP_ACP 0
@@ -22,7 +23,6 @@ int WINAPI MultiByteToWideChar(UINT, DWORD, const char *, int, wchar_t *, int);
 int WINAPI WideCharToMultiByte(UINT, DWORD, const wchar_t *, int, char *, int, const char *, int *);
 
 #define ID_SRC 1001
-#define ID_LOAD 1002
 #define ID_CAT 1003
 #define ID_CON 1004
 #define ID_STATUS 1005
@@ -37,6 +37,14 @@ int WINAPI WideCharToMultiByte(UINT, DWORD, const wchar_t *, int, char *, int, c
 #define ID_SEARCH 1014
 #define ID_COPY 2001
 #define ID_COPYNAME 2002
+#define ID_SRC_EDIT 2003
+#define ID_SRC_DEL  2004
+#define ID_NAME_EDIT 3001
+#define ID_NAME_OK   3002
+#define ID_NAME_CANCEL 3003
+#define ID_NAME_LBL1 3004
+#define ID_NAME_LBL2 3005
+#define ID_NAME_PREVIEW 3006
 #define WM_APP_STATUS (WM_APP + 1)
 #define WM_APP_LOG (WM_APP + 2)
 #define WM_APP_LOADRESULT (WM_APP + 4)
@@ -159,7 +167,7 @@ typedef struct {
     int group;
 } Channel;
 
-static HWND hMain, hSrc, hLoad, hCatBtn, hConBtn, hStatus;
+static HWND hMain, hSrc, hCatBtn, hConBtn, hStatus;
 static HWND hCatList, hChanList, hSearch, hMpv, hMpvLbl;
 static HWND hUa, hRef, hSid, hSub, hLog;
 static HWND hUaLbl, hRefLbl, hSidLbl;
@@ -194,10 +202,16 @@ static HANDLE mpv_proc = NULL, mpv_pipe = NULL;
 static int play_idx = -1, play_state = 0, play_spin_phase = 0;
 static unsigned play_seq = 0;   /* 每次点频道递增，用于丢弃旧 mpv 的迟到消息 */
 static wchar_t base_url[1024] = L"";
+/* 历史源：名称 + 地址（文件里按「名称\t地址」存储，旧格式无名称时按地址推导） */
 static wchar_t history[50][1024];
+static wchar_t hist_names[50][128];
 static int nhistory = 0;
 /* 上次成功加载的源：持久化在 m3u_history.txt 首行的 #last= 标记里，不单独开文件 */
 static wchar_t last_src[2048] = L"";
+/* 当前已成功加载的源：下拉重复选择时不再重新加载 */
+static wchar_t loaded_src[2048] = L"";
+/* 命名弹窗期间要摘掉全局 Ctrl+V 热键，否则在输入框里粘贴会被主窗口再截一次 */
+static int modal_name_dlg = 0;
 static char appdir[MAX_PATH];
 
 /* ---------- 小工具 ---------- */
@@ -304,6 +318,21 @@ static void init_appdir(void) {
     if (slash) slash[1] = 0;
 }
 static void path_join(char *out, const char *name) { sprintf(out, "%s%s", appdir, name); }
+
+/* ---------- 右键诊断日志：写入 exe 同目录 m3u_dbg.log，用于确认消息是否到达 ---------- */
+static void dbglog(const char *fmt, ...) {
+    char path[MAX_PATH], line[1024];
+    va_list ap;
+    FILE *f;
+    path_join(path, "m3u_dbg.log");
+    f = fopen(path, "a");
+    if (!f) return;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    fprintf(f, "%s\n", line);
+    fclose(f);
+}
 
 /* ---------- TV 图标：像素级绘制，超采样抗锯齿 ---------- */
 static int in_rr(float x, float y, float x0, float y0, float x1, float y1, float r) {
@@ -747,7 +776,7 @@ static void draw_list_item(DRAWITEMSTRUCT *d, int is_cat) {
 }
 static void draw_button(DRAWITEMSTRUCT *d) {
     HDC dc = d->hDC; RECT r = d->rcItem;
-    int primary = (d->CtlID == ID_LOAD);
+    int primary = 0;   /* 加载按钮已移除，类别/日志统一用次要胶囊样式 */
     int pressed = (d->itemState & ODS_SELECTED) != 0;
     int hov = (hover_btn == (int)d->CtlID);
     int rad = 9;  /* 胶囊圆角 */
@@ -784,7 +813,55 @@ static void draw_button(DRAWITEMSTRUCT *d) {
     SelectObject(dc, of);
 }
 
+/* ---------- 源名称工具 ---------- */
+/* 从 URL/文件路径推导一个默认名称：取主机名或文件名 */
+static void derive_src_name(const wchar_t *src, wchar_t *out, int cap) {
+    out[0] = 0;
+    if (!src || !*src) { wcscpy(out, L"新源"); return; }
+    const wchar_t *p = wcsstr(src, L"://");
+    if (p) {
+        const wchar_t *h = p + 3, *e = wcschr(h, L'/');
+        int n = e ? (int)(e - h) : (int)wcslen(h);
+        if (n > cap - 1) n = cap - 1;
+        wcsncpy(out, h, n); out[n] = 0;
+    } else {
+        const wchar_t *sl = wcsrchr(src, L'\\');
+        if (!sl) sl = wcsrchr(src, L'/');
+        const wchar_t *b = sl ? sl + 1 : src;
+        wcsncpy(out, b, cap - 1); out[cap - 1] = 0;
+    }
+    if (!out[0]) wcscpy(out, L"新源");
+}
+/* 文件名安全化：去掉 Windows 非法字符，空串回退为「新源」 */
+static void safe_file_name(const wchar_t *name, wchar_t *out, int cap) {
+    int n = 0;
+    for (const wchar_t *p = name; *p && n < cap - 1; p++) {
+        wchar_t c = *p;
+        if (c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' ||
+            c == L'"' || c == L'<' || c == L'>' || c == L'|' || c < 32) c = L'_';
+        out[n++] = c;
+    }
+    out[n] = 0;
+    trim(out);
+    if (!out[0]) wcscpy(out, L"新源");
+}
+/* 按地址查已有名称；没找到时按地址推导一个 */
+static void hist_name_of(const wchar_t *src, wchar_t *out, int cap) {
+    for (int i = 0; i < nhistory; i++) if (wcscmp(history[i], src) == 0) {
+        wcsncpy(out, hist_names[i], cap - 1); out[cap - 1] = 0;
+        return;
+    }
+    derive_src_name(src, out, cap);
+}
+
 /* ---------- 历史 ---------- */
+/* 用内存数组整体重建下拉，避免增量插删导致顺序错位或丢项 */
+static void hist_sync_combo(void) {
+    SendMessageW(hSrc, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < nhistory; i++)
+        SendMessageW(hSrc, CB_ADDSTRING, 0, (LPARAM)hist_names[i]);
+    if (nhistory) SendMessageW(hSrc, CB_SETCURSEL, 0, 0);
+}
 static void hist_write(void) {
     char path[MAX_PATH]; path_join(path, "m3u_history.txt");
     FILE *f = fopen(path, "w");
@@ -796,9 +873,9 @@ static void hist_write(void) {
         free(ls);
     }
     for (int i = 0; i < nhistory; i++) {
-        char *s = w2u8(history[i]);
-        fputs(s, f); fputc('\n', f);
-        free(s);
+        char *n = w2u8(hist_names[i]), *s = w2u8(history[i]);
+        fputs(n, f); fputc('\t', f); fputs(s, f); fputc('\n', f);
+        free(n); free(s);
     }
     fclose(f);
 }
@@ -817,42 +894,106 @@ static void hist_load(void) {
             continue;
         }
         if (line[0] == '#') continue;                /* 其它注释行忽略 */
-        wchar_t *w = u8(line);
-        wcsncpy(history[nhistory], w, 1023);
-        history[nhistory][1023] = 0;
-        SendMessageW(hSrc, CB_ADDSTRING, 0, (LPARAM)history[nhistory]);
-        nhistory++;
+        char *tab = strchr(line, '\t');
+        wchar_t *w = u8(tab ? tab + 1 : line);        /* 兼容旧格式：整行就是地址 */
+        wcsncpy(history[nhistory], w, 1023); history[nhistory][1023] = 0;
         free(w);
+        if (tab) {
+            *tab = 0;
+            wchar_t *n = u8(line);
+            wcsncpy(hist_names[nhistory], n, 127); hist_names[nhistory][127] = 0;
+            free(n);
+        } else derive_src_name(history[nhistory], hist_names[nhistory], 128);
+        if (!hist_names[nhistory][0]) derive_src_name(history[nhistory], hist_names[nhistory], 128);
+        nhistory++;
     }
     fclose(f);
     if (nhistory || last_src[0]) src_bar_needed = 1;   /* 有历史/恢复标记：空状态也保留源栏便于换源 */
-    if (nhistory) { SendMessageW(hSrc, CB_SETCURSEL, 0, 0); clear_src_sel(); }
+    hist_sync_combo();
 }
-static void hist_add(const wchar_t *src) {
+/* 新增源（name 为 NULL 时按地址推导/保留已有名称） */
+static void hist_add(const wchar_t *name, const wchar_t *src) {
     if (!src || !*src || wcscmp(src, L"(剪贴板内容)") == 0) return;
-    for (int i = 0; i < nhistory; i++) if (wcscmp(history[i], src) == 0) return;
+    for (int i = 0; i < nhistory; i++) if (wcscmp(history[i], src) == 0) {
+        /* 已存在：若这次给了明确名称则更新显示 */
+        if (name && *name && wcscmp(hist_names[i], name)) {
+            wcsncpy(hist_names[i], name, 127); hist_names[i][127] = 0;
+            hist_sync_combo();
+            SendMessageW(hSrc, CB_SETCURSEL, i, 0);
+            hist_write();
+        }
+        return;
+    }
     if (nhistory == 50) nhistory--;
     for (int i = nhistory; i > 0; i--) {
         wcscpy(history[i], history[i - 1]);
-        SendMessageW(hSrc, CB_DELETESTRING, i - 1, 0);
-        SendMessageW(hSrc, CB_INSERTSTRING, i, (LPARAM)history[i]);
+        wcscpy(hist_names[i], hist_names[i - 1]);
     }
     wcsncpy(history[0], src, 1023); history[0][1023] = 0;
-    SendMessageW(hSrc, CB_INSERTSTRING, 0, (LPARAM)history[0]);
-    SendMessageW(hSrc, CB_SETCURSEL, 0, 0);
+    if (name && *name) { wcsncpy(hist_names[0], name, 127); hist_names[0][127] = 0; }
+    else derive_src_name(src, hist_names[0], 128);
     nhistory++;
+    hist_sync_combo();
     hist_write();
 }
 static void hist_remove(const wchar_t *src) {
     if (!src || !*src) return;
     for (int i = 0; i < nhistory; i++) if (wcscmp(history[i], src) == 0) {
-        for (int j = i; j < nhistory - 1; j++) wcscpy(history[j], history[j + 1]);
+        for (int j = i; j < nhistory - 1; j++) {
+            wcscpy(history[j], history[j + 1]);
+            wcscpy(hist_names[j], hist_names[j + 1]);
+        }
         nhistory--;
-        SendMessageW(hSrc, CB_RESETCONTENT, 0, 0);
-        for (int j = 0; j < nhistory; j++) SendMessageW(hSrc, CB_ADDSTRING, 0, (LPARAM)history[j]);
+        hist_sync_combo();
+        if (nhistory) SendMessageW(hSrc, CB_SETCURSEL, 0, 0);
         hist_write();
         return;
     }
+}
+/* 按地址把下拉选中项切过去（启动恢复用） */
+/* 按索引重命名源：只改显示名称，地址不变 */
+static void hist_rename(int idx, const wchar_t *name) {
+    if (idx < 0 || idx >= nhistory || !name || !*name) return;
+    wcsncpy(hist_names[idx], name, 127); hist_names[idx][127] = 0;
+    hist_sync_combo();
+    SendMessageW(hSrc, CB_SETCURSEL, idx, 0);
+    hist_write();
+}
+/* 按索引改源：同时更新名称、地址、缓存文件与「上次源 / 当前源」标记 */
+static void hist_edit_at(int idx, const wchar_t *name, const wchar_t *new_src) {
+    if (idx < 0 || idx >= nhistory || !new_src || !*new_src) return;
+    wchar_t old[1024]; wcsncpy(old, history[idx], 1023); old[1023] = 0;
+    if (name && *name) { wcsncpy(hist_names[idx], name, 127); hist_names[idx][127] = 0; }
+    if (wcscmp(old, new_src) != 0) {
+        wcsncpy(history[idx], new_src, 1023); history[idx][1023] = 0;
+        if (wcscmp(old, last_src) == 0) { wcsncpy(last_src, new_src, 2047); last_src[2047] = 0; }
+        if (wcscmp(old, loaded_src) == 0) { wcsncpy(loaded_src, new_src, 2047); loaded_src[2047] = 0; }
+        if (wcsstr(old, L"m3u_sources") != NULL) DeleteFileW(old);  /* 旧缓存文件随地址更新作废 */
+    }
+    hist_sync_combo();
+    SendMessageW(hSrc, CB_SETCURSEL, idx, 0);
+    clear_src_sel();
+    hist_write();
+}
+/* 按索引删除源：同时清理缓存文件与「上次源」标记。返回删除后顶上来的索引（-1=已清空） */
+static int hist_remove_at(int idx) {
+    if (idx < 0 || idx >= nhistory) return -1;
+    wchar_t src[1024]; wcsncpy(src, history[idx], 1023); src[1023] = 0;
+    if (wcscmp(src, last_src) == 0) { last_src[0] = 0; }
+    if (wcscmp(src, loaded_src) == 0) { loaded_src[0] = 0; }
+    /* 粘贴文本缓存的 m3u_sources\*.m3u 一并删除；URL 源只删历史 */
+    if (wcsstr(src, L"m3u_sources") != NULL) DeleteFileW(src);
+    hist_remove(src);
+    int keep = idx < nhistory ? idx : nhistory - 1;
+    SendMessageW(hSrc, CB_SETCURSEL, keep, 0);
+    clear_src_sel();
+    return keep;
+}
+static void hist_select_by_src(const wchar_t *src) {
+    int sel = 0;
+    for (int i = 0; i < nhistory; i++) if (wcscmp(history[i], src) == 0) { sel = i; break; }
+    SendMessageW(hSrc, CB_SETCURSEL, sel, 0);
+    clear_src_sel();
 }
 
 static int hist_contains(const wchar_t *src) {
@@ -1108,9 +1249,9 @@ static void fill_lists(void) {
 }
 /* 依据 has_content / console_on 更新所有子控件可见性（不依赖 hMain，可在 WM_CREATE 中调用） */
 static void update_controls_visible(void) {
-    /* 空状态但有历史/加载失败史：只露源地址栏 + 加载按钮 + 状态栏，方便换源重试 */
+    /* 空状态但有历史/加载失败史：只露源下拉 + 状态栏，方便换源重试 */
     int bar = has_content || src_bar_needed;
-    HWND bar_ctls[] = {hSrc, hLoad, hStatus};
+    HWND bar_ctls[] = {hSrc, hStatus};
     HWND main[] = {hCatBtn, hConBtn, hSearch, hCatList, hChanList};
     HWND con[]  = {hMpvLbl, hMpv, hUaLbl, hUa, hRefLbl, hRef, hSidLbl, hSid, hSub, hLog};
     int show_con = has_content && console_on;
@@ -1130,12 +1271,11 @@ static void relayout(void) {
         if (hMain) InvalidateRect(hMain, NULL, TRUE);
     }
     if (!has_content) {
-        /* 空状态：有历史/失败史时仍布局源地址栏 + 加载按钮 + 状态栏，供换源重试 */
+        /* 空状态：有历史/失败史时仍布局源下拉 + 状态栏，供换源重试 */
         if (src_bar_needed) {
             RECT crc; GetClientRect(hMain, &crc);
             int cw = crc.right, bw = 44, gap = 4;
-            MoveWindow(hSrc, 8, ROW1_Y, cw - 12 - 3 * (bw + gap), 200, TRUE);
-            MoveWindow(hLoad, cw - 4 - 3 * (bw + gap), ROW1_Y, bw, 24, TRUE);
+            MoveWindow(hSrc, 8, ROW1_Y, cw - 12 - 2 * (bw + gap), 200, TRUE);
             MoveWindow(hStatus, 10, STATUS_Y, cw - 44, 18, TRUE);
         }
         return;   /* 其余控件不布局、不填充列表，父窗口只画说明文字 */
@@ -1158,8 +1298,7 @@ static void relayout(void) {
     int bw = 44, gap = 4;
     /* ComboBox 的 MoveWindow 高度 = 编辑框 + 下拉列表总高度，压成 24 会让下拉列表
        只剩几像素（看不到历史条目）。给足 200，可见的编辑框部分仍按字体自然高度显示。 */
-    MoveWindow(hSrc, 8, ROW1_Y, w - 12 - 3 * (bw + gap), 200, TRUE);
-    MoveWindow(hLoad, w - 4 - 3 * (bw + gap), ROW1_Y, bw, 24, TRUE);
+    MoveWindow(hSrc, 8, ROW1_Y, w - 12 - 2 * (bw + gap), 200, TRUE);
     MoveWindow(hCatBtn, w - 4 - 2 * (bw + gap), ROW1_Y, bw, 24, TRUE);
     MoveWindow(hConBtn, w - 4 - (bw + gap), ROW1_Y, bw, 24, TRUE);
     MoveWindow(hStatus, 10, STATUS_Y, w - 44, 18, TRUE);  /* 右端留 34px 给加载 spinner */
@@ -1407,9 +1546,12 @@ static DWORD WINAPI load_thread(LPVOID p) {
         if (!b) r->err = 2;
         else {
             data = decode_bytes(b, len); free(b);
-            wchar_t dir[2048]; wcscpy(dir, src);
-            wchar_t *sl = wcsrchr(dir, L'\\'); if (sl) sl[1] = 0;
-            r->base = dupw(dir);
+            /* 粘贴文本的缓存文件不代表原始 URL 路径，不用它补全相对地址 */
+            if (!wcsstr(src, L"m3u_sources")) {
+                wchar_t dir[2048]; wcscpy(dir, src);
+                wchar_t *sl = wcsrchr(dir, L'\\'); if (sl) sl[1] = 0;
+                r->base = dupw(dir);
+            }
         }
     }
     if (data) {
@@ -1421,13 +1563,170 @@ static DWORD WINAPI load_thread(LPVOID p) {
     return 0;
 }
 
-static void load_source(void) {
-    wchar_t src[2048]; get_text(hSrc, src, 2048);
+/* ---------- 粘贴源命名弹窗 ---------- */
+typedef struct {
+    wchar_t name[128];
+    wchar_t src[2048];          /* 编辑模式下的链接/内容 */
+    const wchar_t *preview;
+    const wchar_t *title;
+    int accepted;
+    int src_cap;
+    int editable_src;           /* 1=链接框可编辑（编辑源），0=只读预览（粘贴新源） */
+} NameCtx;
+static NameCtx *g_nctx = NULL;
+static int name_dlg_done = 0;
+
+static LRESULT CALLBACK NameDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        HFONT f = g_font ? g_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        CreateWindowExW(0, L"STATIC", L"源名称：", WS_CHILD | WS_VISIBLE,
+                        14, 14, 80, 20, h, (HMENU)ID_NAME_LBL1, NULL, NULL);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                        14, 36, 392, 24, h, (HMENU)ID_NAME_EDIT, NULL, NULL);
+        CreateWindowExW(0, L"STATIC", (g_nctx && g_nctx->editable_src) ? L"源链接 / 内容（可编辑）：" : L"粘贴的地址 / 内容预览：",
+                        WS_CHILD | WS_VISIBLE, 14, 70, 392, 18, h, (HMENU)ID_NAME_LBL2, NULL, NULL);
+        {
+            DWORD es = WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL;
+            if (!(g_nctx && g_nctx->editable_src)) es |= ES_READONLY;   /* 粘贴新源时只读；编辑源时可改链接 */
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", es,
+                            14, 92, 392, 110, h, (HMENU)ID_NAME_PREVIEW, NULL, NULL);
+        }
+        CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        254, 214, 80, 26, h, (HMENU)ID_NAME_OK, NULL, NULL);
+        CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        342, 214, 64, 26, h, (HMENU)ID_NAME_CANCEL, NULL, NULL);
+        int ids[6] = {ID_NAME_LBL1, ID_NAME_EDIT, ID_NAME_LBL2, ID_NAME_PREVIEW, ID_NAME_OK, ID_NAME_CANCEL};
+        for (int i = 0; i < 6; i++) SendMessageW(GetDlgItem(h, ids[i]), WM_SETFONT, (WPARAM)f, TRUE);
+        if (g_nctx) {
+            SetDlgItemTextW(h, ID_NAME_EDIT, g_nctx->name);
+            SetDlgItemTextW(h, ID_NAME_PREVIEW, g_nctx->preview ? g_nctx->preview : L"");
+        }
+        HWND e = GetDlgItem(h, ID_NAME_EDIT);
+        SetFocus(e); SendMessageW(e, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_NAME_OK) {
+            wchar_t t[128]; GetDlgItemTextW(h, ID_NAME_EDIT, t, 128);
+            trim(t);
+            if (!t[0]) { MessageBoxW(h, L"请输入源名称", L"提示", MB_OK | MB_ICONINFORMATION); return 0; }
+            if (g_nctx && g_nctx->editable_src) {
+                wchar_t s[2048]; GetDlgItemTextW(h, ID_NAME_PREVIEW, s, 2048);
+                trim(s);
+                if (!s[0]) { MessageBoxW(h, L"请输入源链接 / 内容", L"提示", MB_OK | MB_ICONINFORMATION); return 0; }
+                wcsncpy(g_nctx->src, s, g_nctx->src_cap - 1); g_nctx->src[g_nctx->src_cap - 1] = 0;
+            }
+            if (g_nctx) { wcscpy(g_nctx->name, t); g_nctx->accepted = 1; }
+            DestroyWindow(h); return 0;
+        }
+        if (LOWORD(wp) == ID_NAME_CANCEL || LOWORD(wp) == IDCANCEL) { DestroyWindow(h); return 0; }
+        break;
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN) { SendMessageW(h, WM_COMMAND, ID_NAME_OK, 0); return 0; }
+        if (wp == VK_ESCAPE) { DestroyWindow(h); return 0; }
+        break;
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY: name_dlg_done = 1; return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+/* 弹窗返回 1=确认（name_out 为输入名称），0=取消
+   edit_src!=NULL 时进入「编辑源」模式：链接框可编辑，确认后写回 edit_src（容量 edit_cap）。 */
+static int show_name_dialog_ex(wchar_t *name_out, int cap, const wchar_t *def_name, const wchar_t *preview,
+                               const wchar_t *title, wchar_t *edit_src, int edit_cap) {
+    static int cls_ok = 0;
+    if (!cls_ok) {
+        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = NameDlgProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"m3u_name_dlg";
+        cls_ok = RegisterClassW(&wc) != 0;
+    }
+    NameCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    wcsncpy(ctx.name, def_name ? def_name : L"新源", 127);
+    ctx.preview = preview;
+    ctx.title = title;
+    if (edit_src && edit_cap > 1) {
+        ctx.editable_src = 1;
+        ctx.src_cap = edit_cap;
+        wcsncpy(ctx.src, edit_src, edit_cap - 1); ctx.src[edit_cap - 1] = 0;
+    }
+    g_nctx = &ctx; name_dlg_done = 0;
+
+    RECT wr; GetWindowRect(hMain, &wr);
+    int x = wr.left + (wr.right - wr.left - 420) / 2;
+    int y = wr.top + 90;
+    if (x < 8) x = 8;
+    if (y < 8) y = 8;
+    if (x + 420 > GetSystemMetrics(SM_CXSCREEN) - 8) x = GetSystemMetrics(SM_CXSCREEN) - 428;
+    if (y + 280 > GetSystemMetrics(SM_CYSCREEN) - 8) y = GetSystemMetrics(SM_CYSCREEN) - 288;
+
+    if (hotkey_on) { UnregisterHotKey(hMain, 1); hotkey_on = 0; }
+    modal_name_dlg = 1;
+    EnableWindow(hMain, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"m3u_name_dlg",
+        title ? title : L"添加播放源", WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, 420, 280,
+        hMain, NULL, GetModuleHandleW(NULL), NULL);
+    if (!dlg) { modal_name_dlg = 0; EnableWindow(hMain, TRUE); g_nctx = NULL; return 0; }
+    ShowWindow(dlg, SW_SHOW); SetForegroundWindow(dlg);
+    SendMessageW(dlg, DM_SETDEFID, ID_NAME_OK, 0);   /* 回车 = 确定 */
+    HWND first_edit = GetDlgItem(dlg, ID_NAME_EDIT);
+    SetFocus(first_edit); SendMessageW(first_edit, EM_SETSEL, 0, -1);
+    MSG msg;
+    while (!name_dlg_done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (!IsDialogMessageW(dlg, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    EnableWindow(hMain, TRUE); SetForegroundWindow(hMain);
+    modal_name_dlg = 0;
+    int ok = ctx.accepted;
+    if (ok) {
+        wcsncpy(name_out, ctx.name, cap - 1); name_out[cap - 1] = 0;
+        if (ctx.editable_src && edit_src) { wcsncpy(edit_src, ctx.src, edit_cap - 1); edit_src[edit_cap - 1] = 0; }
+    }
+    g_nctx = NULL;
+    return ok;
+}
+/* 粘贴新源：链接框只读预览 */
+static int show_name_dialog(wchar_t *name_out, int cap, const wchar_t *def_name, const wchar_t *preview, const wchar_t *title) {
+    return show_name_dialog_ex(name_out, cap, def_name, preview, title, NULL, 0);
+}
+/* 把粘贴的 m3u 文本保存为独立缓存文件，使命名源可重复加载 */
+static int save_source_content(const wchar_t *name, const wchar_t *content, wchar_t *path_out, int cap) {
+    wchar_t dir[1024], base[80], path[1024];
+    swprintf(dir, L"%ls\\m3u_sources", u8(appdir));
+    CreateDirectoryW(dir, NULL);
+    safe_file_name(name, base, 60);
+    for (int k = 1; k < 1000; k++) {
+        if (k == 1) swprintf(path, L"%ls\\%ls.m3u", dir, base);
+        else swprintf(path, L"%ls\\%ls_%d.m3u", dir, base, k);
+        if (!file_exists_w(path)) break;
+        if (k == 999) return 0;
+    }
+    FILE *f = _wfopen(path, L"wb");
+    if (!f) return 0;
+    char *s = w2u8(content);
+    fputs(s, f); free(s); fclose(f);
+    wcsncpy(path_out, path, cap - 1); path_out[cap - 1] = 0;
+    return 1;
+}
+
+static void load_source(const wchar_t *src0) {
+    wchar_t src[2048];
+    if (src0) wcsncpy(src, src0, 2047); else { src[0] = 0; }
+    src[2047] = 0;
     trim(src);
     if (!src[0]) return;
     if (loading) { set_text(hStatus, L"正在加载中，请稍候…"); return; }
+    if (has_content && loaded_src[0] && wcscmp(src, loaded_src) == 0) {
+        set_text(hStatus, L"该源已加载，未重复加载"); return;
+    }
     loading = 1;
-    wchar_t st[2100]; swprintf(st, L"正在加载：%.40ls…", src); set_text(hStatus, st);
+    wchar_t nm[128], st[512]; hist_name_of(src, nm, 128);
+    swprintf(st, L"正在加载：%ls…", nm); set_text(hStatus, st);
     wchar_t ua[1024]; get_text(hUa, ua, 1024); if (!ua[0]) MultiByteToWideChar(CP_UTF8, 0, UA_STR, -1, ua, 1024);
     LoadArg *a = (LoadArg *)malloc(sizeof(LoadArg));
     if (!a) { loading = 0; set_text(hStatus, L"加载失败：内存不足"); return; }
@@ -1437,38 +1736,44 @@ static void load_source(void) {
     InvalidateRect(hMain, NULL, FALSE);   /* 立即画出 spinner */
 }
 static void paste_clipboard(void) {
+    if (modal_name_dlg) return;
     if (!OpenClipboard(hMain)) return;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
-    if (h) {
-        wchar_t *txt = (wchar_t *)GlobalLock(h);
-        wchar_t *full = dupw(txt);
-        GlobalUnlock(h);
-        wchar_t *p = wcschr(full, L'\n');
-        wchar_t first[2048];
-        if (p) { int n = (int)(p - full); if (n > 2047) n = 2047; wcsncpy(first, full, n); first[n] = 0; }
-        else { wcsncpy(first, full, 2047); first[2047] = 0; }
-        trim(first);
-        if (wcsstr(full, L"#EXTM3U")) {
-            set_text(hSrc, L"(剪贴板内容)");
-            parse_m3u(full, NULL);
-            has_content = (nch > 0);
-            if (nch > 0) {
-                wchar_t st[256]; swprintf(st, L"共 %d 个频道 / %d 个类别", nch, ngroup); set_text(hStatus, st);
-                /* 粘贴的文本没有可复载的地址：把内容缓存为文件，下次启动按文件还原 */
-                char cp[MAX_PATH]; path_join(cp, "_m3u_last.m3u");
-                FILE *cf = fopen(cp, "wb");
-                if (cf) { char *u8s = w2u8(full); fputs(u8s, cf); free(u8s); fclose(cf);
-                    wchar_t wpath[2048]; MultiByteToWideChar(CP_UTF8, 0, cp, -1, wpath, 2048);
-                    last_save(wpath); }
-            } else set_text(hStatus, L"解析失败：无频道");
-            relayout();
-        } else {
-            set_text(hSrc, first);
-            load_source();
-        }
-        free(full);
+    if (!h) { CloseClipboard(); return; }
+    wchar_t *txt = (wchar_t *)GlobalLock(h);
+    wchar_t *full = dupw(txt);
+    GlobalUnlock(h);
+    CloseClipboard();   /* 弹窗前必须释放，否则弹窗输入框拿不到剪贴板 */
+    if (!full || !full[0]) { free(full); return; }
+
+    wchar_t *p = wcschr(full, L'\n');
+    wchar_t first[2048];
+    if (p) { int n = (int)(p - full); if (n > 2047) n = 2047; wcsncpy(first, full, n); first[n] = 0; }
+    else { wcsncpy(first, full, 2047); first[2047] = 0; }
+    trim(first);
+    int is_text = wcsstr(full, L"#EXTM3U") != NULL;
+
+    wchar_t def_name[128], preview[1024];
+    if (is_text) {
+        wcscpy(def_name, L"粘贴的源");
+        wcsncpy(preview, full, 1023); preview[1023] = 0;
+    } else {
+        derive_src_name(first, def_name, 128);
+        wcsncpy(preview, first, 1023); preview[1023] = 0;
     }
-    CloseClipboard();
+    wchar_t name[128];
+    if (!show_name_dialog(name, 128, def_name, preview, L"添加播放源")) { free(full); return; }
+
+    wchar_t src[2048];
+    if (is_text) {
+        if (!save_source_content(name, full, src, 2048)) {
+            set_text(hStatus, L"保存源失败：无法写入 m3u_sources 目录"); free(full); return;
+        }
+    } else wcsncpy(src, first, 2047), src[2047] = 0;
+
+    free(full);
+    hist_add(name, src);
+    load_source(src);   /* 命名确认后立刻加载新源 */
 }
 
 /* ---------- 停靠栏 / hover 轮询 ---------- */
@@ -1486,7 +1791,7 @@ static void dock_tick(void) {
     { int editing = 0;
       HWND f = GetFocus();
       if (f) editing = (f == hSearch || f == hSrc || f == hUa || f == hRef || f == hSid || f == hMpv || f == hLog);
-      int want = dock_shown && !editing;
+      int want = dock_shown && !editing && !modal_name_dlg;
       if (want != hotkey_on) {
           if (want) hotkey_on = RegisterHotKey(hMain, 1, MOD_CONTROL, 'V') ? 1 : 0;
           else { UnregisterHotKey(hMain, 1); hotkey_on = 0; }
@@ -1504,6 +1809,7 @@ static void dock_tick(void) {
         play_spin_phase++;
         invalidate_play_icon_row(play_idx);
     }
+    if (modal_name_dlg) return;   /* 命名弹窗期间主窗口保持原地，不随鼠标隐藏 */
     if (!GetCursorPos(&p)) return;
     RECT wr; GetWindowRect(hMain, &wr);
     int ww = wr.right - wr.left;
@@ -1540,16 +1846,16 @@ static void dock_tick(void) {
             InvalidateRect(hMain, &sr2, FALSE); } } }
     /* 按钮 hover */
     int nh = 0;
-    HWND btns[3] = {hLoad, hCatBtn, hConBtn};
-    int ids[3] = {ID_LOAD, ID_CAT, ID_CON};
-    for (int i = 0; i < 3; i++) {
+    HWND btns[2] = {hCatBtn, hConBtn};
+    int ids[2] = {ID_CAT, ID_CON};
+    for (int i = 0; i < 2; i++) {
         RECT r; GetWindowRect(btns[i], &r);
         if (PtInRect(&r, p)) { nh = ids[i]; break; }
     }
     if (nh != hover_btn) {
         int oh = hover_btn; hover_btn = nh;
-        if (oh) { HWND w = oh == ID_LOAD ? hLoad : (oh == ID_CAT ? hCatBtn : hConBtn); InvalidateRect(w, NULL, FALSE); }
-        if (nh) { HWND w = nh == ID_LOAD ? hLoad : (nh == ID_CAT ? hCatBtn : hConBtn); InvalidateRect(w, NULL, FALSE); }
+        if (oh) InvalidateRect(oh == ID_CAT ? hCatBtn : hConBtn, NULL, FALSE);
+        if (nh) InvalidateRect(nh == ID_CAT ? hCatBtn : hConBtn, NULL, FALSE);
     }
     /* 列表行 hover */
     HWND ls[2] = {hCatList, hChanList};
@@ -1589,14 +1895,91 @@ static void copy_text_to_clipboard(HWND h, const wchar_t *s) {
     CloseClipboard();
 }
 
+/* ---------- 源下拉右键菜单：子类化 combo 及其内部列表，在源头拦截右键 ----------
+   CBS_DROPDOWNLIST 展开后真正接收右键的是 combo 内部的 list 窗口，
+   同时子类化 combo 与 hwndList，两条路径都记录日志并弹菜单。 */
+static WNDPROC orig_src_proc = NULL;
+static WNDPROC orig_src_list_proc = NULL;
+static HWND hSrcList = NULL;
+
+static void src_show_menu(HWND owner, int x, int y, int idx) {
+    int cmd;
+    dbglog("[menu] show owner=%p x=%d y=%d idx=%d n=%d", owner, x, y, idx, nhistory);
+    if (idx < 0 && nhistory) idx = 0;
+    if (idx < 0 || idx >= nhistory) { dbglog("[menu] ABORT: invalid idx"); return; }
+    SendMessageW(hSrc, CB_SETCURSEL, idx, 0);   /* 高亮目标项，不触发加载 */
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_SRC_EDIT, L"编辑源名称");
+    AppendMenuW(m, MF_STRING, ID_SRC_DEL, L"删除该源");
+    menu_open = 1;
+    cmd = (int)TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD, x, y, 0, owner, NULL);
+    menu_open = 0;
+    DestroyMenu(m);
+    dbglog("[menu] result=%d", cmd);
+    if (cmd == ID_SRC_EDIT || cmd == ID_SRC_DEL)
+        SendMessageW(hMain, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+}
+
+static void src_handle_rclick(HWND h, UINT msg, LPARAM lp, int from_list) {
+    POINT pt;
+    int idx = -1;
+    dbglog("[rclick] HIT h=%p msg=%u from_list=%d", h, msg, from_list);
+    if (msg == WM_CONTEXTMENU) {
+        pt.x = (short)LOWORD(lp); pt.y = (short)HIWORD(lp);
+        if (pt.x == -1 && pt.y == -1) { RECT r; GetWindowRect(h, &r); pt.x = r.left + 12; pt.y = r.top + 10; }
+    } else {
+        pt.x = (short)LOWORD(lp); pt.y = (short)HIWORD(lp);
+        ClientToScreen(h, &pt);
+    }
+    if (from_list && hSrcList) {
+        POINT cp = pt; ScreenToClient(hSrcList, &cp);
+        LRESULT r = SendMessageW(hSrcList, LB_ITEMFROMPOINT, 0, MAKELPARAM(cp.x, cp.y));
+        dbglog("[rclick] LB_ITEMFROMPOINT r=%08lx", r);
+        if (HIWORD(r) == 0) idx = (int)LOWORD(r);
+    }
+    if (idx < 0) idx = (int)SendMessageW(hSrc, CB_GETCURSEL, 0, 0);
+    dbglog("[rclick] pos=%d,%d idx=%d", pt.x, pt.y, idx);
+    src_show_menu(hMain, pt.x, pt.y, idx);
+}
+
+static LRESULT CALLBACK src_subproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU)
+        dbglog("[combo] msg=%u wp=%p lp=%08lx", msg, (void*)wp, (unsigned long)lp);
+    if (msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU) {
+        src_handle_rclick(h, msg, lp, 0);
+        return 0;   /* 吞掉，不让 combo 把右键当普通点击处理 */
+    }
+    return CallWindowProcW(orig_src_proc, h, msg, wp, lp);
+}
+static LRESULT CALLBACK src_list_subproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU)
+        dbglog("[list] msg=%u wp=%p lp=%08lx", msg, (void*)wp, (unsigned long)lp);
+    if (msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU) {
+        src_handle_rclick(h, msg, lp, 1);
+        return 0;
+    }
+    return CallWindowProcW(orig_src_list_proc, h, msg, wp, lp);
+}
+
 /* ---------- 窗口过程 ---------- */
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        hSrc = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWN | CBS_AUTOHSCROLL,
+        /* 源下拉只显示名称：CBS_DROPDOWNLIST 不可编辑，选中即加载 */
+        hSrc = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
             4, 4, 100, 200, h, (HMENU)ID_SRC, NULL, NULL);
-        hLoad = CreateWindowExW(0, L"BUTTON", L"加载", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-            0, 0, 44, 24, h, (HMENU)ID_LOAD, NULL, NULL);
+        orig_src_proc = (WNDPROC)SetWindowLongPtrW(hSrc, GWLP_WNDPROC, (LONG_PTR)src_subproc);
+        {
+            COMBOBOXINFO cbi; memset(&cbi, 0, sizeof(cbi)); cbi.cbSize = sizeof(cbi);
+            BOOL ok = GetComboBoxInfo(hSrc, &cbi);
+            dbglog("[init] combo=%p subclass_combo=%p getinfo=%d hwndList=%p hwndItem=%p",
+                   (void*)hSrc, (void*)orig_src_proc, ok, (void*)cbi.hwndList, (void*)cbi.hwndItem);
+            if (ok && cbi.hwndList) {
+                hSrcList = cbi.hwndList;
+                orig_src_list_proc = (WNDPROC)SetWindowLongPtrW(hSrcList, GWLP_WNDPROC, (LONG_PTR)src_list_subproc);
+                dbglog("[init] subclass_list=%p", (void*)orig_src_list_proc);
+            }
+        }
         hCatBtn = CreateWindowExW(0, L"BUTTON", L"类别", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 44, 24, h, (HMENU)ID_CAT, NULL, NULL);
         hConBtn = CreateWindowExW(0, L"BUTTON", L"日志", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -1630,7 +2013,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         hLog = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_BORDER | ES_MULTILINE | ES_READONLY |
             ES_WANTRETURN | WS_VSCROLL, 0, 0, 100, 100, h, (HMENU)ID_LOG, NULL, NULL);
         { wchar_t ua[1024]; MultiByteToWideChar(CP_UTF8, 0, UA_STR, -1, ua, 1024); set_text(hUa, ua); }
-        { HWND cs[] = {hSrc, hLoad, hCatBtn, hConBtn, hStatus, hSearch, hCatList, hChanList,
+        { HWND cs[] = {hSrc, hCatBtn, hConBtn, hStatus, hSearch, hCatList, hChanList,
                        hMpvLbl, hMpv, hUaLbl, hUa, hRefLbl, hRef, hSidLbl, hSid, hSub, hLog};
           for (unsigned i = 0; i < sizeof(cs) / sizeof(cs[0]); i++)
               SendMessageW(cs[i], WM_SETFONT, (WPARAM)g_font, TRUE); }
@@ -1649,7 +2032,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 char line[2048];
                 if (fgets(line, sizeof(line), f)) {
                     line[strcspn(line, "\r\n")] = 0;
-                    if (line[0]) hist_add(u8(line));
+                    if (line[0]) hist_add(NULL, u8(line));
                 }
                 fclose(f);
             }
@@ -1864,9 +2247,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             parse_m3u(r->data, base);
             has_content = (nch > 0);
             if (nch > 0) {
-                hist_add(src);
+                hist_add(NULL, src);
                 last_save(src);   /* 记住本次成功加载的源，下次启动优先恢复它 */
-                wchar_t st[256]; swprintf(st, L"共 %d 个频道 / %d 个类别", nch, ngroup); set_text(hStatus, st);
+                wcsncpy(loaded_src, src, 2047); loaded_src[2047] = 0;
+                wchar_t nm[128], st[320]; hist_name_of(src, nm, 128);
+                swprintf(st, L"%ls：共 %d 个频道 / %d 个类别", nm, nch, ngroup);
+                set_text(hStatus, st);
             } else { confirm_remove_source(src, L"解析失败：无频道（m3u 里没有可用频道）"); }
             /* URL 加载成功后按同源推导 Referer（原逻辑在 worker，移回主线程操作控件） */
             if (r->is_url) {
@@ -1918,7 +2304,48 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 hover_clear = 0;
             }
             break;
-        case ID_LOAD: load_source(); break;
+        case ID_SRC:
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                int i = (int)SendMessageW(hSrc, CB_GETCURSEL, 0, 0);
+                if (i >= 0 && i < nhistory) {
+                    if (has_content && loaded_src[0] && wcscmp(history[i], loaded_src) == 0)
+                        set_text(hStatus, L"该源已加载，未重复加载");
+                    else load_source(history[i]);
+                }
+            }
+            break;
+        case ID_SRC_EDIT: {
+            int i = (int)SendMessageW(hSrc, CB_GETCURSEL, 0, 0);
+            dbglog("[command] SRC_EDIT i=%d n=%d", i, nhistory);
+            if (i >= 0 && i < nhistory) {
+                wchar_t nm[128], src[2048];
+                wcsncpy(src, history[i], 2047); src[2047] = 0;
+                if (show_name_dialog_ex(nm, 128, hist_names[i], src, L"编辑播放源", src, 2048)) {
+                    hist_edit_at(i, nm, src);
+                    wchar_t st[256]; swprintf(st, L"已更新源：%ls", nm); set_text(hStatus, st);
+                }
+            }
+            break;
+        }
+        case ID_SRC_DEL: {
+            int i = (int)SendMessageW(hSrc, CB_GETCURSEL, 0, 0);
+            dbglog("[command] SRC_DEL i=%d n=%d", i, nhistory);
+            if (i >= 0 && i < nhistory) {
+                wchar_t box[512], deleted[2048];
+                wcsncpy(deleted, history[i], 2047); deleted[2047] = 0;
+                int was_loaded = (has_content && wcscmp(deleted, loaded_src) == 0);
+                swprintf(box, L"确定删除源「%ls」吗？\n\n%ls", hist_names[i], history[i]);
+                if (hotkey_on) { UnregisterHotKey(hMain, 1); hotkey_on = 0; }
+                int ans = MessageBoxW(h, box, L"删除源", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST);
+                if (ans == IDYES) {
+                    int keep = hist_remove_at(i);
+                    wchar_t st[256]; swprintf(st, L"已删除源（剩余 %d 个）", nhistory); set_text(hStatus, st);
+                    /* 删除的是当前已加载源：立即加载顶上来的那个，避免停留在空/旧内容 */
+                    if (was_loaded && keep >= 0 && keep < nhistory) load_source(history[keep]);
+                }
+            }
+            break;
+        }
         case ID_CAT:
             show_cat = !show_cat;
             set_text(hCatBtn, show_cat ? L"类别" : L"全频");
@@ -1956,7 +2383,40 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         return 0;
-    case WM_CONTEXTMENU:
+    case WM_CONTEXTMENU: {
+        COMBOBOXINFO cbi; memset(&cbi, 0, sizeof(cbi)); cbi.cbSize = sizeof(cbi);
+        GetComboBoxInfo(hSrc, &cbi);
+        dbglog("[wnd] WM_CONTEXTMENU wp=%p combo=%p list=%p item=%p",
+               (void*)wp, (void*)hSrc, (void*)cbi.hwndList, (void*)cbi.hwndItem);
+        /* 右键下拉列表时，wParam 可能是 combo 内部 listbox/edit 的句柄，不一定就是 hSrc */
+        int from_src = ((HWND)wp == hSrc) ||
+                       (cbi.hwndList && (HWND)wp == cbi.hwndList) ||
+                       (cbi.hwndItem && (HWND)wp == cbi.hwndItem);
+        if (from_src) {
+            POINT pt; pt.x = (short)LOWORD(lp); pt.y = (short)HIWORD(lp);
+            if (pt.x == -1 && pt.y == -1) { RECT r; GetWindowRect(hSrc, &r); pt.x = r.left + 12; pt.y = r.top + 10; }
+            int idx = -1;
+            /* 先按鼠标位置在下拉列表里精确命中；回退到当前选中项；再回退到第 0 项 */
+            if (cbi.hwndList) {
+                POINT cp = pt; ScreenToClient(cbi.hwndList, &cp);
+                LRESULT r = SendMessageW(cbi.hwndList, LB_ITEMFROMPOINT, 0, MAKELPARAM(cp.x, cp.y));
+                if (HIWORD(r) == 0 && (int)LOWORD(r) >= 0 && (int)LOWORD(r) < nhistory)
+                    idx = (int)LOWORD(r);
+            }
+            if (idx < 0) idx = (int)SendMessageW(hSrc, CB_GETCURSEL, 0, 0);
+            if (idx < 0 && nhistory) idx = 0;
+            if (idx >= 0 && idx < nhistory) {
+                SendMessageW(hSrc, CB_SETCURSEL, idx, 0);   /* 高亮点中的项，不触发加载 */
+                HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, ID_SRC_EDIT, L"编辑源名称");
+                AppendMenuW(m, MF_STRING, ID_SRC_DEL, L"删除该源");
+                menu_open = 1;
+                TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
+                menu_open = 0;
+                DestroyMenu(m);
+            }
+            return 0;
+        }
         if ((HWND)wp == hChanList) {
             POINT pt; pt.x = (short)LOWORD(lp); pt.y = (short)HIWORD(lp);
             if (pt.x == -1 && pt.y == -1) { RECT r; GetWindowRect(hChanList, &r); pt.x = r.left + 20; pt.y = r.top + 20; }
@@ -1974,6 +2434,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    }
     case WM_SIZE:
         if (!setting_pos && LOWORD(lp) > 100 && LOWORD(lp) != auto_width) user_width = LOWORD(lp);
         /* 整窗圆角，配合内部胶囊/屏框形成圆润外观 */
@@ -1992,6 +2453,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, wchar_t *cmd, int show) {
     init_appdir();
+    { char p[MAX_PATH]; path_join(p, "m3u_dbg.log"); FILE *fp = fopen(p, "w"); if (fp) fclose(fp); }
+    dbglog("=== start ===");
     init_theme();
     WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = WndProc; wc.hInstance = inst;
@@ -2012,28 +2475,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, wchar_t *cmd, int show) {
         set_text(hStatus, L"未检测到 mpv，正在自动下载最小环境…");
         CreateThread(NULL, 0, download_mpv_thread, NULL, 0, NULL);
     } else set_text(hMpv, mpv);
-    /* 启动恢复：优先加载上次退出时实际加载的源（m3u_history.txt 的 #last= 标记），
-       而不是历史最近一条（如上次是粘贴文本，历史里不会有） */
+    /* 启动恢复：加载 #last= 标记的源。粘贴文本的源已缓存成 m3u_sources 下的文件，
+       和 URL/本地文件走同一条后台加载链路，历史里没有也会按地址补一个名称。 */
     if (last_src[0]) {
-        if (wcsstr(last_src, L"_m3u_last.m3u") && !has_scheme(last_src)) {
-            /* 上次是粘贴的 m3u 文本：直接读缓存文件解析，不进历史、不写历史 */
-            int len = 0; unsigned char *b = read_all(last_src, &len);
-            if (b) {
-                wchar_t *data = decode_bytes(b, len); free(b);
-                if (data) {
-                    if (is_valid_m3u(data)) {
-                        parse_m3u(data, NULL);
-                        has_content = (nch > 0);
-                        if (nch > 0) { wchar_t st[256]; swprintf(st, L"共 %d 个频道 / %d 个类别", nch, ngroup); set_text(hStatus, st); }
-                        relayout();
-                    }
-                    free(data);
-                }
-            }
-        } else {
-            set_text(hSrc, last_src);
-            load_source();   /* URL/文件路径：走正常后台加载，历史里已有则自动去重置顶 */
-        }
+        hist_select_by_src(last_src);
+        load_source(last_src);
     }
     /* 没有恢复标记时保持空状态说明页，不再自动加载历史最近一条 */
     /* 启动即停靠隐藏：只露最右侧几像素彩色边条 */
@@ -2044,6 +2490,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, wchar_t *cmd, int show) {
     SetWindowPos(hMain, HWND_TOPMOST, dock_x, wr.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     dock_ready = 1;
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    dbglog("[loop] entering message loop hMain=%p hSrc=%p hSrcList=%p", (void*)hMain, (void*)hSrc, (void*)hSrcList);
+    while (GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_RBUTTONDOWN || msg.message == WM_RBUTTONUP || msg.message == WM_CONTEXTMENU) {
+            wchar_t cname[64]; cname[0] = 0;
+            GetClassNameW(msg.hwnd, cname, 64);
+            char cna[128]; cna[0] = 0;
+            WideCharToMultiByte(CP_ACP, 0, cname, -1, cna, sizeof(cna), NULL, NULL);
+            dbglog("[loop] msg=%u hwnd=%p class=%s", msg.message, (void*)msg.hwnd, cna);
+        }
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
     return 0;
 }
