@@ -88,6 +88,8 @@ int WINAPI WideCharToMultiByte(UINT, DWORD, const wchar_t *, int, char *, int, c
 #define C_LED_AMBER RGB(0xFF,0xCA,0x66)   /* 类别屏：荧光琥珀 */
 #define C_LED_DIMG  RGB(0x1E,0x63,0x49)
 #define C_LED_DIMA  RGB(0x6B,0x4A,0x18)
+#define C_LED_GRAY  RGB(0x80,0x86,0x8E)   /* 播放失败频道：灰色字 */
+#define C_LED_DIMGR RGB(0x31,0x34,0x38)   /* 播放失败频道：暗灰光晕 */
 #define C_LED_HI    RGB(0xE6,0xFF,0xF2)
 #define C_LED_BEZEL RGB(0x86,0x8E,0x99)
 #define HEADER_H    32
@@ -165,6 +167,7 @@ typedef struct {
     wchar_t *name;
     wchar_t *url;
     int group;
+    int failed;   /* 播放失败后置 1，频道名显示灰色；播放成功自动清零 */
 } Channel;
 
 static HWND hMain, hSrc, hCatBtn, hConBtn, hStatus;
@@ -198,9 +201,13 @@ static int src_bar_needed = 0;
 static wchar_t filter[256] = L"";
 static int user_width = 0, auto_width = 0, setting_pos = 0;
 static HANDLE mpv_proc = NULL, mpv_pipe = NULL;
-/* 频道行图标状态：0=普通三角 1=起播中(旋转 spinner) 2=播放中(均衡器图标) */
+static HANDLE mpv_ipc = NULL;                 /* mpv 命名管道 IPC 客户端（暂停/恢复控制） */
+static wchar_t mpv_ipc_name[256] = L"";
+/* 频道行图标状态：0=普通三角 1=起播中(spinner) 2=播放中(均衡器) 3=已暂停(双竖条) */
 static int play_idx = -1, play_state = 0, play_spin_phase = 0;
 static unsigned play_seq = 0;   /* 每次点频道递增，用于丢弃旧 mpv 的迟到消息 */
+static DWORD last_toggle_tick = 0;   /* 最近一次暂停/恢复时刻，抑制双击重复触发 */
+static WNDPROC orig_chan_proc = NULL;
 static wchar_t base_url[1024] = L"";
 /* 历史源：名称 + 地址（文件里按「名称\t地址」存储，旧格式无名称时按地址推导） */
 static wchar_t history[50][1024];
@@ -258,6 +265,22 @@ static void invalidate_play_icon_row(int idx) {
         }
         break;
     }
+}
+/* 频道播放失败/恢复时重绘整行：文字颜色不局限于左侧图标小条带 */
+static void invalidate_channel_row(int idx) {
+    if (!hChanList || idx < 0) return;
+    for (int i = 0; i < nvisible; i++) if (visible[i] == idx) {
+        RECT ir;
+        if (SendMessageW(hChanList, LB_GETITEMRECT, i, (LPARAM)&ir) != LB_ERR)
+            InvalidateRect(hChanList, &ir, FALSE);
+        break;
+    }
+}
+/* 更新单个频道的失败态；只在状态变化后触发重绘 */
+static void set_channel_failed(int idx, int failed) {
+    if (idx < 0 || idx >= nch || chs[idx].failed == failed) return;
+    chs[idx].failed = failed;
+    invalidate_channel_row(idx);
 }
 /* 设置当前频道的图标状态：普通三角 → 起播 spinner → 播放中均衡器 */
 static void set_play_icon(int idx, int state) {
@@ -720,8 +743,20 @@ static void draw_list_item(DRAWITEMSTRUCT *d, int is_cat) {
         Ellipse(dc, r.left + 8, cy - 3, r.left + 14, cy + 3);
         SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(b);
     } else if (d->itemID < (UINT)nvisible && visible[d->itemID] == play_idx && play_state) {
-        /* 当前频道：起播中画旋转 spinner，播放后画琥珀均衡器，都与普通三角区分 */
-        if (play_state == 1) {
+        /* 当前频道：起播 spinner / 播放均衡器 / 暂停双竖条，都与普通三角区分 */
+        if (play_state == 3) {
+            /* 已暂停：两根琥珀竖条 */
+            for (int i = 0; i < 2; i++) {
+                int x = r.left + 8 + i * 6;
+                RECT glow = {x - 1, cy - 6, x + 4, cy + 6};
+                RECT bar  = {x, cy - 5, x + 3, cy + 5};
+                HBRUSH gb = CreateSolidBrush(C_LED_DIMA); FillRect(dc, &glow, gb); DeleteObject(gb);
+                HBRUSH bb = CreateSolidBrush(C_LED_AMBER); FillRect(dc, &bar, bb); DeleteObject(bb);
+                HBRUSH hb = CreateSolidBrush(C_LED_HI);
+                RECT top = {x, cy - 5, x + 3, cy - 4};
+                FillRect(dc, &top, hb); DeleteObject(hb);
+            }
+        } else if (play_state == 1) {
             int cx = r.left + 14, rr = 5;
             HPEN dp = CreatePen(PS_SOLID, 1, C_LED_DIMG);
             HGDIOBJ dop = SelectObject(dc, dp);
@@ -756,6 +791,14 @@ static void draw_list_item(DRAWITEMSTRUCT *d, int is_cat) {
     }
     wchar_t t[1024]; t[0] = 0;
     SendMessageW(d->hwndItem, LB_GETTEXT, d->itemID, (LPARAM)t);
+    /* 播放失败的频道名固定显示灰色，连选中高亮也不覆盖；播放成功后自动恢复原色 */
+    int failed = 0;
+    if (!is_cat && d->itemID < (UINT)nvisible) {
+        int ci = visible[d->itemID];
+        failed = (ci >= 0 && ci < nch && chs[ci].failed);
+    }
+    COLORREF text_core = failed ? C_LED_GRAY : (sel ? C_LED_HI : core);
+    COLORREF text_halo = failed ? C_LED_DIMGR : halo;
     RECT tr = {r.left + 22, r.top, r.right - 4, r.bottom};
     /* 悬停且文本超出可视宽度 → 走马灯；否则静态省略 */
     int target = (mq_hwnd == d->hwndItem && mq_item == (int)d->itemID);
@@ -770,9 +813,9 @@ static void draw_list_item(DRAWITEMSTRUCT *d, int is_cat) {
     }
     if (target) mq_span = needs;   /* 定时器据此推进/暂停相位 */
     if (target && needs > 0)
-        led_marquee(dc, &tr, t, sel ? C_LED_HI : core, halo, mq_phase, needs);
+        led_marquee(dc, &tr, t, text_core, text_halo, mq_phase, needs);
     else
-        led_text(dc, &tr, t, sel ? C_LED_HI : core, halo);
+        led_text(dc, &tr, t, text_core, text_halo);
 }
 static void draw_button(DRAWITEMSTRUCT *d) {
     HDC dc = d->hDC; RECT r = d->rcItem;
@@ -1047,6 +1090,7 @@ static void add_channel(wchar_t *name, wchar_t *group, wchar_t *url) {
     chs[nch].name = dupw(name);
     chs[nch].url = dupw(url);
     chs[nch].group = group_index(group);
+    chs[nch].failed = 0;
     nch++;
 }
 static void get_attr(wchar_t *line, const wchar_t *key, wchar_t *out, int cap) {
@@ -1417,13 +1461,57 @@ static BOOL CALLBACK close_fail_box_cb(HWND w, LPARAM lp) {
     return TRUE;
 }
 
+/* ---------- mpv 命名管道 IPC：暂停/恢复当前频道 ---------- */
+static void ipc_close(void) {
+    if (mpv_ipc) { CloseHandle(mpv_ipc); mpv_ipc = NULL; }
+}
+/* mpv 启动后管道可能尚未就绪，短暂重试建立连接 */
+static HANDLE ipc_connect(const wchar_t *name) {
+    for (int i = 0; i < 20; i++) {
+        HANDLE h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (h != INVALID_HANDLE_VALUE) return h;
+        if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PIPE_BUSY) break;
+        Sleep(50);
+    }
+    return NULL;
+}
+/* 发送一条 JSON IPC 命令；不读响应（pause 切换无需回读，避免阻塞 UI） */
+static int ipc_send(const char *json) {
+    if (!mpv_ipc) return 0;
+    DWORD written = 0, len = (DWORD)strlen(json);
+    return WriteFile(mpv_ipc, json, len, &written, NULL) && written == len;
+}
+/* 点击已播放频道：在暂停/恢复之间切换，图标与状态同步 */
+static void toggle_play_pause(void) {
+    if (play_idx < 0 || play_idx >= nch) return;
+    last_toggle_tick = GetTickCount();
+    if (play_state == 2) {
+        if (ipc_send("{\"command\":[\"set_property\",\"pause\",true]}\n")) {
+            set_play_icon(play_idx, 3);   /* 已暂停：双竖条图标 */
+            set_text(hStatus, L"已暂停，再次点击继续播放");
+        } else set_text(hStatus, L"暂停失败：控制通道不可用");
+    } else if (play_state == 3) {
+        if (ipc_send("{\"command\":[\"set_property\",\"pause\",false]}\n")) {
+            set_play_icon(play_idx, 2);   /* 恢复：均衡器图标 */
+            set_text(hStatus, L"继续播放");
+        } else set_text(hStatus, L"恢复失败：控制通道不可用");
+    }
+}
+
 static void play_channel(int idx) {
     if (idx < 0 || idx >= nch) return;
     EnumThreadWindows(GetCurrentThreadId(), close_fail_box_cb, 0);
+    /* 已播放/已暂停的频道：点击只切换暂停状态，不重载 mpv
+       双击会连发 SELCHANGE/DBLCLK，用时间戳抑制第二次重复 toggle */
+    if (mpv_proc && play_idx == idx && (play_state == 2 || play_state == 3)) {
+        if (GetTickCount() - last_toggle_tick > 400) toggle_play_pause();
+        return;
+    }
     play_seq++;              /* 切台后旧 mpv 的消息全部作废 */
     set_play_icon(idx, 1);   /* 点下频道即刻转 spinner，mpv 真正出画后再换成播放中图标 */
     if (mpv_proc) { TerminateProcess(mpv_proc, 0); CloseHandle(mpv_proc); mpv_proc = NULL; }
     if (mpv_pipe) { CloseHandle(mpv_pipe); mpv_pipe = NULL; }
+    ipc_close();
     wchar_t exe[1024], ua[1024], ref[1024], sid[64], url[2048];
     get_text(hMpv, exe, 1024); if (!exe[0]) wcscpy(exe, L"mpv");
     get_text(hUa, ua, 1024); if (!ua[0]) MultiByteToWideChar(CP_UTF8, 0, UA_STR, -1, ua, 1024);
@@ -1434,6 +1522,13 @@ static void play_channel(int idx) {
     int vis = SendMessageW(hSub, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
     swprintf(cmd, L"\"%ls\" --no-border --msg-level=all=info --sub-auto=all --sid=%ls --sub-visibility=%ls --user-agent=\"%ls\"",
              exe, sid, vis ? L"yes" : L"no", ua);
+    /* 命名管道名带进程号+播放序号，避免多实例/多次播放冲突 */
+    swprintf(mpv_ipc_name, L"\\\\.\\pipe\\m3u_mpv_%lu_%u", (unsigned long)GetCurrentProcessId(), play_seq);
+    {
+        wchar_t tipc[8192];
+        swprintf(tipc, L"%ls --input-ipc-server=\"%ls\"", cmd, mpv_ipc_name);
+        wcscpy(cmd, tipc);
+    }
     if (ref[0]) {
         wchar_t tmp[2048]; swprintf(tmp, L"%ls --referrer=\"%ls\"", cmd, ref);
         wcscpy(cmd, tmp);
@@ -1453,6 +1548,7 @@ static void play_channel(int idx) {
     SECURITY_ATTRIBUTES sa; memset(&sa, 0, sizeof(sa)); sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
     HANDLE rd, wr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        set_channel_failed(idx, 1);
         set_play_icon(-1, 0);
         set_text(hStatus, L"播放失败：无法创建管道");
         return;
@@ -1466,6 +1562,7 @@ static void play_channel(int idx) {
         mpv_proc = pi.hProcess; CloseHandle(pi.hThread);
         mpv_pipe = rd;
         CloseHandle(wr);
+        mpv_ipc = ipc_connect(mpv_ipc_name);   /* 供点击已播放频道时 toggle 暂停/恢复 */
         { MpvThreadArg *a = (MpvThreadArg *)xmalloc(sizeof(MpvThreadArg));
           a->h = rd; a->seq = play_seq;
           CreateThread(NULL, 0, pipe_thread, a, 0, NULL); }
@@ -1482,6 +1579,7 @@ static void play_channel(int idx) {
         set_text(hStatus, st);
     } else {
         CloseHandle(rd); CloseHandle(wr);
+        set_channel_failed(idx, 1);
         set_play_icon(-1, 0);
         set_text(hStatus, L"播放失败：未找到 mpv");
     }
@@ -1961,6 +2059,25 @@ static LRESULT CALLBACK src_list_subproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return CallWindowProcW(orig_src_list_proc, h, msg, wp, lp);
 }
 
+/* 频道列表子类化：单击「当前已播放/已暂停」的频道时 toggle，
+   该情况下项已是选中态，不会发 LBN_SELCHANGE，只能在鼠标抬起时拦截。 */
+static LRESULT CALLBACK chan_subproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_LBUTTONUP) {
+        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        LRESULT r = SendMessageW(h, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
+        if (HIWORD(r) == 0) {
+            int item = (int)LOWORD(r);
+            if (item >= 0 && item < nvisible && visible[item] == play_idx &&
+                mpv_proc && (play_state == 2 || play_state == 3) &&
+                GetTickCount() - last_toggle_tick > 400) {
+                SendMessageW(h, LB_SETCURSEL, item, 0);
+                toggle_play_pause();
+            }
+        }
+    }
+    return CallWindowProcW(orig_chan_proc, h, msg, wp, lp);
+}
+
 /* ---------- 窗口过程 ---------- */
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -1996,6 +2113,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         hChanList = CreateWindowExW(0, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
             0, 0, 100, 100, h, (HMENU)ID_CHANLIST, NULL, NULL);
+        orig_chan_proc = (WNDPROC)SetWindowLongPtrW(hChanList, GWLP_WNDPROC, (LONG_PTR)chan_subproc);
         hMpvLbl = CreateWindowExW(0, L"STATIC", L"mpv:", WS_CHILD, 4, 0, 32, 18, h, NULL, NULL, NULL);
         hMpv = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
             0, 0, 100, 20, h, (HMENU)ID_MPV, NULL, NULL);
@@ -2203,11 +2321,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_LOG:
         append_log((wchar_t *)lp); return 0;
     case WM_APP_PLAYSTART:
-        if ((unsigned)lp == play_seq && play_state == 1 && play_idx >= 0) set_play_icon(play_idx, 2);
+        if ((unsigned)lp == play_seq && play_state == 1 && play_idx >= 0 && play_idx < nch) {
+            set_channel_failed(play_idx, 0);   /* mpv 已开始播放 → 频道名恢复正常色 */
+            set_play_icon(play_idx, 2);
+        }
         return 0;
     case WM_APP_PLAYEND:
         if ((unsigned)lp != play_seq) return 0;   /* 旧 mpv 的退出消息，不影响当前频道 */
-        set_play_icon(-1, 0);   /* 先还原频道图标，再处理失败弹窗 */
+        ipc_close();               /* mpv 已退出，关闭 IPC 客户端句柄 */
+        {
+            int idx = play_idx;                /* 图标状态清空前先记住本次播放的频道 */
+            set_play_icon(-1, 0);   /* 先还原频道图标，再处理失败弹窗 */
+            if (idx >= 0 && idx < nch) {
+                if ((int)wp != 0) set_channel_failed(idx, 1);   /* 非零退出码 → 频道名变灰 */
+                else set_channel_failed(idx, 0);                  /* 正常结束 → 保持/恢复正常色 */
+            }
+        }
         if ((int)wp == 0) return 0;
         /* 播放失败弹窗：退出码 + 最近捕获的错误行，免去手动翻日志 */
         {

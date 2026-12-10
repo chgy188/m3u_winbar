@@ -1,22 +1,4 @@
 === start ===
-[init] combo=0000000000370472 subclass_combo=00007FFE57326110 getinfo=1 hwndList=0000000000120BCC hwndItem=0000000000000000
-[init] subclass_list=00007FFE57326130
-[loop] entering message loop hMain=00000000001A0BD4 hSrc=0000000000370472 hSrcList=0000000000120BCC
-[loop] msg=516 hwnd=0000000000370472 class=ComboBox
-[combo] msg=516 wp=0000000000000002 lp=0006004b
-[loop] msg=517 hwnd=0000000000370472 class=ComboBox
-[combo] msg=517 wp=0000000000000000 lp=0006004b
-[rclick] HIT h=0000000000370472 msg=517 from_list=0
-[rclick] pos=90,49 idx=0
-[menu] show owner=00000000001A0BD4 x=90 y=49 idx=0 n=2
-[menu] result=2003
-[command] SRC_EDIT i=0 n=2
-[loop] msg=516 hwnd=0000000000370472 class=ComboBox
-[combo] msg=516 wp=0000000000000002 lp=000f0038
-[loop] msg=517 hwnd=0000000000370472 class=ComboBox
-[combo] msg=517 wp=0000000000000000 lp=000f0038
-[rclick] HIT h=0000000000370472 msg=517 from_list=0
-[rclick] pos=71,58 idx=0
-[menu] show owner=00000000001A0BD4 x=71 y=58 idx=0 n=2
-[menu] result=2004
-[command] SRC_DEL i=0 n=2
+[init] combo=0000000000180E32 subclass_combo=00007FFA477E6120 getinfo=1 hwndList=00000000000B0E56 hwndItem=0000000000000000
+[init] subclass_list=00007FFA477E6140
+[loop] entering message loop hMain=0000000000090D88 hSrc=0000000000180E32 hSrcList=00000000000B0E56
