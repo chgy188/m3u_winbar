@@ -39,6 +39,8 @@ int WINAPI WideCharToMultiByte(UINT, DWORD, const wchar_t *, int, char *, int, c
 #define ID_COPYNAME 2002
 #define ID_SRC_EDIT 2003
 #define ID_SRC_DEL  2004
+#define ID_FAV  2005
+#define GRP_FAV (-2)   /* 固定「收藏」分类的 group_sel 哨兵值 */
 #define ID_NAME_EDIT 3001
 #define ID_NAME_OK   3002
 #define ID_NAME_CANCEL 3003
@@ -168,6 +170,7 @@ typedef struct {
     wchar_t *url;
     int group;
     int failed;   /* 播放失败后置 1，频道名显示灰色；播放成功自动清零 */
+    int fav;      /* 1=已收藏 */
 } Channel;
 
 static HWND hMain, hSrc, hCatBtn, hConBtn, hStatus;
@@ -192,6 +195,9 @@ static int nch = 0, capch = 0;
 static wchar_t **groups = NULL;
 static int ngroup = 0, capgroup = 0;
 static int group_sel = 0;
+/* 收藏：按频道 URL 持久化（m3u_favorites.txt），换源/重启仍保留 */
+static wchar_t **favs = NULL;
+static int nfav = 0, capfav = 0;
 static int *visible = NULL;
 static int nvisible = 0, capvis = 0;
 static int show_cat = 1, console_on = 0;
@@ -1078,6 +1084,49 @@ static void last_save(const wchar_t *src) {
     hist_write();   /* 重写历史文件，顺带更新 #last= 标记 */
 }
 
+/* ---------- 收藏：按 URL 持久化到 m3u_favorites.txt ---------- */
+static int fav_has(const wchar_t *url) {
+    if (!url || !*url) return 0;
+    for (int i = 0; i < nfav; i++) if (wcscmp(favs[i], url) == 0) return 1;
+    return 0;
+}
+static void fav_save(void) {
+    char path[MAX_PATH]; path_join(path, "m3u_favorites.txt");
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < nfav; i++) { char *s = w2u8(favs[i]); fputs(s, f); fputc('\n', f); free(s); }
+    fclose(f);
+}
+static void fav_load(void) {
+    char path[MAX_PATH]; path_join(path, "m3u_favorites.txt");
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[2048];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0]) continue;
+        wchar_t *w = u8(line);
+        if (!fav_has(w)) {
+            if (nfav == capfav) { capfav = capfav ? capfav * 2 : 32; favs = (wchar_t **)xrealloc(favs, capfav * sizeof(wchar_t *)); }
+            favs[nfav++] = dupw(w);
+        }
+        free(w);
+    }
+    fclose(f);
+}
+static int fav_toggle(const wchar_t *url) {
+    if (!url || !*url) return 0;
+    for (int i = 0; i < nfav; i++) if (wcscmp(favs[i], url) == 0) {
+        free(favs[i]);
+        for (int j = i; j < nfav - 1; j++) favs[j] = favs[j + 1];
+        nfav--; fav_save();
+        return 0;   /* 已取消收藏 */
+    }
+    if (nfav == capfav) { capfav = capfav ? capfav * 2 : 32; favs = (wchar_t **)xrealloc(favs, capfav * sizeof(wchar_t *)); }
+    favs[nfav++] = dupw(url); fav_save();
+    return 1;   /* 已收藏 */
+}
+
 /* ---------- m3u 解析 ---------- */
 static int group_index(const wchar_t *g) {
     for (int i = 0; i < ngroup; i++) if (wcscmp(groups[i], g) == 0) return i;
@@ -1091,6 +1140,7 @@ static void add_channel(wchar_t *name, wchar_t *group, wchar_t *url) {
     chs[nch].url = dupw(url);
     chs[nch].group = group_index(group);
     chs[nch].failed = 0;
+    chs[nch].fav = fav_has(url);
     nch++;
 }
 static void get_attr(wchar_t *line, const wchar_t *key, wchar_t *out, int cap) {
@@ -1266,11 +1316,16 @@ static void fill_lists(void) {
     mq_span = 0; mq_phase = 0;   /* 列表重建，走马灯重新测量 */
     SendMessageW(hCatList, WM_SETREDRAW, FALSE, 0);
     SendMessageW(hCatList, LB_RESETCONTENT, 0, 0);
+    /* 固定首项「收藏」，其后是 m3u 里的真实类别 */
+    { wchar_t *lab = fit_text(L"收藏", 0); SendMessageW(hCatList, LB_ADDSTRING, 0, (LPARAM)lab); free(lab); }
     for (int i = 0; i < ngroup; i++) {
         wchar_t *lab = fit_text(groups[i], 0);
         SendMessageW(hCatList, LB_ADDSTRING, 0, (LPARAM)lab); free(lab);
     }
-    if (ngroup) SendMessageW(hCatList, LB_SETCURSEL, group_sel, 0);
+    {
+        int selrow = (group_sel == GRP_FAV) ? 0 : group_sel + 1;
+        if (selrow <= ngroup) SendMessageW(hCatList, LB_SETCURSEL, selrow, 0);
+    }
     SendMessageW(hCatList, WM_SETREDRAW, TRUE, 0);
 
     SendMessageW(hChanList, WM_SETREDRAW, FALSE, 0);
@@ -1278,7 +1333,10 @@ static void fill_lists(void) {
     if (nch + 1 > capvis) { capvis = nch + 1; visible = (int *)xrealloc(visible, capvis * sizeof(int)); }
     nvisible = 0;
     for (int i = 0; i < nch; i++) {
-        if (show_cat && chs[i].group != group_sel) continue;
+        if (show_cat) {
+            if (group_sel == GRP_FAV) { if (!chs[i].fav) continue; }
+            else if (chs[i].group != group_sel) continue;
+        }
         if (filter[0] && !match_i(chs[i].name, filter)) continue;
         visible[nvisible++] = i;
         wchar_t *lab = fit_text(chs[i].name, 0);
@@ -2143,6 +2201,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(hSearch, EM_SETCUEBANNER, TRUE, (LPARAM)L"过滤当前频道列表…");
         SendMessageW(hSearch, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(6, 4));
         hist_load();
+        fav_load();   /* 收藏在 parse_m3u 时按 URL 匹配，必须先于任何源加载 */
         if (!nhistory) {
             char path[MAX_PATH]; path_join(path, "m3u_player.cfg");
             FILE *f = fopen(path, "r");
@@ -2488,6 +2547,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(hSidLbl, console_on); ShowWindow(hSid, console_on);
             ShowWindow(hSub, console_on); ShowWindow(hLog, console_on);
             relayout(); break;
+        case ID_FAV: {
+            int idx = (int)SendMessageW(hChanList, LB_GETCURSEL, 0, 0);
+            if (idx >= 0 && idx < nvisible) {
+                int ci = visible[idx];
+                if (ci >= 0 && ci < nch) {
+                    int now = fav_toggle(chs[ci].url);
+                    chs[ci].fav = now;
+                    wchar_t st[256];
+                    swprintf(st, now ? L"已收藏：%ls" : L"已取消收藏：%ls", chs[ci].name);
+                    set_text(hStatus, st);
+                    fill_lists();   /* 收藏分类下取消收藏会移除该项，需重建 visible[] 映射 */
+                }
+            }
+            break;
+        }
         case ID_COPY: {
             int idx = (int)SendMessageW(hChanList, LB_GETCURSEL, 0, 0);
             if (idx >= 0 && idx < nvisible) copy_text_to_clipboard(h, chs[visible[idx]].url), set_text(hStatus, L"已复制播放地址");
@@ -2500,7 +2574,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case ID_CATLIST:
             if (HIWORD(wp) == LBN_SELCHANGE) {
-                group_sel = (int)SendMessageW(hCatList, LB_GETCURSEL, 0, 0);
+                int row = (int)SendMessageW(hCatList, LB_GETCURSEL, 0, 0);
+                group_sel = (row <= 0) ? GRP_FAV : (row - 1);   /* 第 0 行固定为收藏 */
+                set_play_icon(-1, 0);   /* 切分类后频道索引失效 */
                 fill_lists();
             }
             break;
@@ -2553,7 +2629,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             int idx = (int)SendMessageW(hChanList, LB_ITEMFROMPOINT, 0, MAKELPARAM(cp.x, cp.y));
             if (idx >= 0 && idx < nvisible) {
                 SendMessageW(hChanList, LB_SETCURSEL, idx, 0);
+                int ci = visible[idx];
                 HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, ID_FAV, ci >= 0 && ci < nch && chs[ci].fav ? L"取消收藏" : L"收藏该频道");
+                AppendMenuW(m, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(m, MF_STRING, ID_COPY, L"复制播放地址");
                 AppendMenuW(m, MF_STRING, ID_COPYNAME, L"复制频道名称");
                 menu_open = 1;
