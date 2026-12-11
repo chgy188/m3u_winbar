@@ -52,6 +52,9 @@ int WINAPI WideCharToMultiByte(UINT, DWORD, const wchar_t *, int, char *, int, c
 #define WM_APP_LOADRESULT (WM_APP + 4)
 #define WM_APP_PLAYSTART (WM_APP + 5)   /* mpv 已开始出画：频道三角 → 播放中图标 */
 #define WM_APP_PLAYEND   (WM_APP + 6)   /* mpv 退出：清除播放状态（wp=退出码） */
+#define RECONNECT_TIMER_ID 2            /* 直播流中断后延迟重连的定时器 */
+#define MAX_RECONNECT 3                 /* 直播流最多连续重连次数 */
+#define RECONNECT_MIN_PLAY_MS 15000     /* 至少播放这么久才 EOF 才算「中断」；短于此是分段流正常结束，不重连 */
 
 #define MPV_URL "https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-pc-windows-msvc.zip"
 #define UA_STR "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -213,6 +216,10 @@ static wchar_t mpv_ipc_name[256] = L"";
 static int play_idx = -1, play_state = 0, play_spin_phase = 0;
 static unsigned play_seq = 0;   /* 每次点频道递增，用于丢弃旧 mpv 的迟到消息 */
 static DWORD last_toggle_tick = 0;   /* 最近一次暂停/恢复时刻，抑制双击重复触发 */
+/* 直播流中断自动重连：仅对「确实开始过播放后异常提前退出」生效，避免点播播完/主动切台误触 */
+static int reconnect_count = 0;      /* 当前频道的连续重连次数 */
+static int reconnect_idx = -1;       /* 正在重连的频道索引（-1 表示无） */
+static DWORD play_began_tick = 0;    /* 本次 mpv 真正开始出画的时刻，用于判断是否异常提前退出 */
 static WNDPROC orig_chan_proc = NULL;
 static wchar_t base_url[1024] = L"";
 /* 历史源：名称 + 地址（文件里按「名称\t地址」存储，旧格式无名称时按地址推导） */
@@ -1556,16 +1563,30 @@ static void toggle_play_pause(void) {
     }
 }
 
-static void play_channel(int idx) {
+/* 判定 URL 是否为「直播流」（=可重连）而非点播文件。
+   点播：url 路径以常见媒体文件扩展名结尾（.mp4/.mkv/.ts 等）→ 播完即结束，不重连。
+   直播：.m3u8、无扩展名、带查询参数（虎牙转推等）→ 异常 EOF 时重连。 */
+static int is_live_stream(const wchar_t *url) {
+    const wchar_t *q = wcschr(url, L'?');       /* 忽略查询串 */
+    wchar_t path[512]; int n = q ? (int)(q - url) : (int)wcslen(url);
+    if (n > 511) n = 511;
+    wcsncpy(path, url, n); path[n] = 0;
+    const wchar_t *dot = wcsrchr(path, L'.');
+    if (!dot) return 1;                          /* 无扩展名(如 /huya/123) → 直播 */
+    const wchar_t *vod[] = { L".mp4", L".mkv", L".avi", L".mov", L".flv", L".ts",
+                             L".wmv", L".m4v", L".webm", L".mp3", L".aac", L".wav" };
+    for (int i = 0; i < (int)(sizeof(vod) / sizeof(vod[0])); i++)
+        if (_wcsicmp(dot, vod[i]) == 0) return 0;  /* 点播文件，不重连 */
+    return 1;                                    /* .m3u8 及其它 → 直播 */
+}
+
+/* 真正启动 mpv：首次播放与直播断流重连共用。
+   调用方（play_channel）负责 toggle 判定与重连计数，本函数只管拉起进程。 */
+static void spawn_mpv(int idx) {
     if (idx < 0 || idx >= nch) return;
-    EnumThreadWindows(GetCurrentThreadId(), close_fail_box_cb, 0);
-    /* 已播放/已暂停的频道：点击只切换暂停状态，不重载 mpv
-       双击会连发 SELCHANGE/DBLCLK，用时间戳抑制第二次重复 toggle */
-    if (mpv_proc && play_idx == idx && (play_state == 2 || play_state == 3)) {
-        if (GetTickCount() - last_toggle_tick > 400) toggle_play_pause();
-        return;
-    }
+    if (hMain) KillTimer(hMain, RECONNECT_TIMER_ID);   /* 取消任何待触发的重连 */
     play_seq++;              /* 切台后旧 mpv 的消息全部作废 */
+    play_began_tick = 0;     /* 新一轮播放：等真正出画后再记录起始时刻 */
     set_play_icon(idx, 1);   /* 点下频道即刻转 spinner，mpv 真正出画后再换成播放中图标 */
     if (mpv_proc) { TerminateProcess(mpv_proc, 0); CloseHandle(mpv_proc); mpv_proc = NULL; }
     if (mpv_pipe) { CloseHandle(mpv_pipe); mpv_pipe = NULL; }
@@ -1578,8 +1599,21 @@ static void play_channel(int idx) {
     wcscpy(url, chs[idx].url);
     wchar_t cmd[8192];
     int vis = SendMessageW(hSub, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
-    swprintf(cmd, L"\"%ls\" --no-border --msg-level=all=info --sub-auto=all --sid=%ls --sub-visibility=%ls --user-agent=\"%ls\"",
-             exe, sid, vis ? L"yes" : L"no", ua);
+    /* 容错参数：直播转推流常有损坏包/时间戳错乱，discardcorrupt 丢坏包不中断、
+       genpts 重建时间戳、framedrop 丢非参考帧，降低因数据损坏导致的提前 End-of-file。
+       只对 m3u8/直播流加（点播文件本身数据完整，无需且避免副作用）。 */
+    {
+        int live = is_live_stream(chs[idx].url);
+        if (live)
+            /* loop-playlist=inf：分段/转推直播流 EOF 后重新加载同一 URL（重新拉流），
+               不是 loop-file 那样在缓存内重播同一段。进程不退出、窗口不闪烁，实现持续续播。
+               点播流不加，播完正常结束。 */
+            swprintf(cmd, L"\"%ls\" --no-border --msg-level=all=info --sub-auto=all --sid=%ls --sub-visibility=%ls --user-agent=\"%ls\" --demuxer-lavf-o=\"fflags=+discardcorrupt+genpts\" --vd-lavc-framedrop=nonref --loop-playlist=inf",
+                     exe, sid, vis ? L"yes" : L"no", ua);
+        else
+            swprintf(cmd, L"\"%ls\" --no-border --msg-level=all=info --sub-auto=all --sid=%ls --sub-visibility=%ls --user-agent=\"%ls\"",
+                     exe, sid, vis ? L"yes" : L"no", ua);
+    }
     /* 命名管道名带进程号+播放序号，避免多实例/多次播放冲突 */
     swprintf(mpv_ipc_name, L"\\\\.\\pipe\\m3u_mpv_%lu_%u", (unsigned long)GetCurrentProcessId(), play_seq);
     {
@@ -1641,6 +1675,21 @@ static void play_channel(int idx) {
         set_play_icon(-1, 0);
         set_text(hStatus, L"播放失败：未找到 mpv");
     }
+}
+
+/* 用户点击频道的入口：toggle 判定 + 重置重连状态 + 真正拉起 mpv */
+static void play_channel(int idx) {
+    if (idx < 0 || idx >= nch) return;
+    EnumThreadWindows(GetCurrentThreadId(), close_fail_box_cb, 0);
+    /* 已播放/已暂停的频道：点击只切换暂停状态，不重载 mpv
+       双击会连发 SELCHANGE/DBLCLK，用时间戳抑制第二次重复 toggle */
+    if (mpv_proc && play_idx == idx && (play_state == 2 || play_state == 3)) {
+        if (GetTickCount() - last_toggle_tick > 400) toggle_play_pause();
+        return;
+    }
+    reconnect_count = 0;    /* 用户主动切台：清空上一次的重连计数 */
+    reconnect_idx = -1;
+    spawn_mpv(idx);
 }
 
 /* ---------- m3u 内容校验 ----------
@@ -2382,6 +2431,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_PLAYSTART:
         if ((unsigned)lp == play_seq && play_state == 1 && play_idx >= 0 && play_idx < nch) {
             set_channel_failed(play_idx, 0);   /* mpv 已开始播放 → 频道名恢复正常色 */
+            play_began_tick = GetTickCount();  /* 记录真正出画时刻，供断流重连判定 */
             set_play_icon(play_idx, 2);
         }
         return 0;
@@ -2390,13 +2440,38 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         ipc_close();               /* mpv 已退出，关闭 IPC 客户端句柄 */
         {
             int idx = play_idx;                /* 图标状态清空前先记住本次播放的频道 */
-            set_play_icon(-1, 0);   /* 先还原频道图标，再处理失败弹窗 */
+            int code = (int)wp;
+            /* 直播流中断重连：退出码0 + 确实出画过 + 播放够久才断 + 直播流 + 未超次数。
+               加「最短播放时长」门槛：分段流每次只播几秒就 EOF 属正常结束，重连只会造成频繁开关，
+               故只有播满 RECONNECT_MIN_PLAY_MS 才判定为中途断流、值得重连。
+               注意必须排除「主动切台」——切台会递增 play_seq，旧消息在上面已被丢弃。 */
+            if (code == 0 && idx >= 0 && idx < nch && play_began_tick &&
+                (GetTickCount() - play_began_tick) >= RECONNECT_MIN_PLAY_MS &&
+                reconnect_count < MAX_RECONNECT && is_live_stream(chs[idx].url)) {
+                reconnect_idx = idx;
+                reconnect_count++;
+                set_channel_failed(idx, 0);
+                set_play_icon(idx, 1);   /* 保持该频道，转回 spinner 表示重连中 */
+                {
+                    wchar_t st[160];
+                    swprintf(st, L"直播中断，正在重连（%d/%d）…", reconnect_count, MAX_RECONNECT);
+                    set_text(hStatus, st);
+                }
+                SetTimer(h, RECONNECT_TIMER_ID, 1500, NULL);   /* 1.5 秒后重连，避免密集重试 */
+                return 0;
+            }
             if (idx >= 0 && idx < nch) {
-                if ((int)wp != 0) set_channel_failed(idx, 1);   /* 非零退出码 → 频道名变灰 */
-                else set_channel_failed(idx, 0);                  /* 正常结束 → 保持/恢复正常色 */
+                if (code != 0) set_channel_failed(idx, 1);   /* 非零退出码 → 频道名变灰 */
+                else set_channel_failed(idx, 0);              /* 正常结束 → 保持/恢复正常色 */
+            }
+            set_play_icon(-1, 0);   /* 还原频道图标 */
+            reconnect_count = 0;    /* 结束/失败：重连序列终止 */
+            reconnect_idx = -1;
+            if (code == 0) {
+                set_text(hStatus, L"播放结束");
+                return 0;
             }
         }
-        if ((int)wp == 0) return 0;
         /* 播放失败弹窗：退出码 + 最近捕获的错误行，免去手动翻日志 */
         {
         wchar_t box[1600];
@@ -2463,6 +2538,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         paste_clipboard(); return 0;
     case WM_TIMER:
         if (wp == TIMER_ID) dock_tick();
+        else if (wp == RECONNECT_TIMER_ID) {
+            KillTimer(h, RECONNECT_TIMER_ID);
+            int ri = reconnect_idx;
+            if (ri >= 0 && ri < nch) spawn_mpv(ri);   /* 直接重启 mpv，不经 play_channel 的 toggle 分支 */
+            else { reconnect_count = 0; reconnect_idx = -1; }
+        }
         return 0;
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
@@ -2652,6 +2733,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         relayout(); return 0;
     case WM_DESTROY:
         KillTimer(h, TIMER_ID);
+        KillTimer(h, RECONNECT_TIMER_ID);
         if (hotkey_on) UnregisterHotKey(h, 1);
         if (mpv_proc) TerminateProcess(mpv_proc, 0);
         PostQuitMessage(0); return 0;
