@@ -1,4 +1,10 @@
 === start ===
-[init] combo=000000000021049C subclass_combo=00007FF864246120 getinfo=1 hwndList=000000000032062E hwndItem=0000000000000000
-[init] subclass_list=00007FF864246140
-[loop] entering message loop hMain=00000000000900D6 hSrc=000000000021049C hSrcList=000000000032062E
+[init] combo=00000000000D06E4 subclass_combo=00007FF8872E6120 getinfo=1 hwndList=00000000000E0490 hwndItem=0000000000000000
+[init] subclass_list=00007FF8872E6140
+[wmcreate] sbn=1 hc=0 nh=4 last=1
+[vis] bar=1 hc=0 sbn=1 srcVis=0 statusVis=0
+[relayout-empty] cw=236 srcRect=15,43,143,68
+[vis] bar=1 hc=0 sbn=1 srcVis=0 statusVis=0
+[relayout-empty] cw=236 srcRect=15,43,143,68
+[loop] entering message loop hMain=00000000000F0C18 hSrc=00000000000D06E4 hSrcList=00000000000E0490
+[relayout-empty] cw=236 srcRect=-229,43,-101,68

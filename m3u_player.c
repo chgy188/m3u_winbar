@@ -1251,15 +1251,22 @@ static unsigned char *read_all(const wchar_t *path, int *len) {
     DWORD got = 0; ReadFile(h, buf, size, &got, NULL); CloseHandle(h);
     buf[got] = 0; *len = (int)got; return buf;
 }
-static int run_hidden(const wchar_t *cmd) {
+/* 带超时执行：返回 1=子进程正常退出，0=退出码非零或启动失败，-1=超时被终止。
+   没有超时兜底时，卡住的 curl 会让后台加载线程永不回传结果，界面 spinner 一直转。 */
+static int run_hidden_to(const wchar_t *cmd, DWORD timeout_ms) {
     STARTUPINFOW si; PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     if (!CreateProcessW(NULL, (wchar_t *)cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return 0;
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
+    DWORD w = WaitForSingleObject(pi.hProcess, timeout_ms);
+    DWORD code = 0; if (w != WAIT_TIMEOUT) GetExitCodeProcess(pi.hProcess, &code);
+    if (w == WAIT_TIMEOUT) { TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return -1; }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return code == 0;
+}
+/* 原有语义：一直等到子进程退出，>0 视为成功 */
+static int run_hidden(const wchar_t *cmd) {
+    return run_hidden_to(cmd, INFINITE) > 0;
 }
 
 /* ---------- mpv 环境 ---------- */
@@ -1370,6 +1377,8 @@ static void update_controls_visible(void) {
         ShowWindow(main[i], has_content ? SW_SHOW : SW_HIDE);
     for (unsigned i = 0; i < sizeof(con) / sizeof(con[0]); i++)
         ShowWindow(con[i], show_con ? SW_SHOW : SW_HIDE);
+    dbglog("[vis] bar=%d hc=%d sbn=%d srcVis=%d statusVis=%d", bar, has_content, src_bar_needed,
+           hSrc ? IsWindowVisible(hSrc) : -1, hStatus ? IsWindowVisible(hStatus) : -1);
 }
 static void relayout(void) {
     static int last_state = -1;
@@ -1386,6 +1395,8 @@ static void relayout(void) {
             int cw = crc.right, bw = 44, gap = 4;
             MoveWindow(hSrc, 8, ROW1_Y, cw - 12 - 2 * (bw + gap), 200, TRUE);
             MoveWindow(hStatus, 10, STATUS_Y, cw - 44, 18, TRUE);
+            RECT sr; GetWindowRect(hSrc, &sr);
+            dbglog("[relayout-empty] cw=%d srcRect=%d,%d,%d,%d", cw, sr.left, sr.top, sr.right, sr.bottom);
         }
         return;   /* 其余控件不布局、不填充列表，父窗口只画说明文字 */
     }
@@ -1724,7 +1735,7 @@ typedef struct {
     wchar_t *src, *data, *base;
     int ok;      /* 数据有效且是合法 m3u */
     int html;    /* 内容像网页（用于错误文案） */
-    int err;     /* 0=网络失败 1=读取失败 2=文件不存在 3=内容无效 */
+    int err;     /* 0=网络失败 1=读取失败 2=文件不存在 3=内容无效 4=下载超时 */
     int is_url;  /* 成功后按 URL 推导 Referer */
 } LoadResult;
 
@@ -1739,8 +1750,11 @@ static DWORD WINAPI load_thread(LPVOID p) {
         r->is_url = 1;
         wchar_t tmp[MAX_PATH]; swprintf(tmp, L"%ls\\_m3u_tmp.txt", u8(appdir));
         wchar_t cmd[4096];
-        swprintf(cmd, L"C:\\Windows\\System32\\curl.exe -sSL -A \"%ls\" -o \"%ls\" \"%ls\"", a->ua, tmp, src);
-        if (!run_hidden(cmd)) r->err = 0;
+        /* curl 自带 connect/max 超时，外层再兜一层：挂起的连接最多 13 秒强制终止，spinner 不会永转 */
+        swprintf(cmd, L"C:\\Windows\\System32\\curl.exe -sSL --connect-timeout 5 --max-time 10 -A \"%ls\" -o \"%ls\" \"%ls\"", a->ua, tmp, src);
+        int rc = run_hidden_to(cmd, 13000);
+        if (rc < 0) { r->err = 4; DeleteFileW(tmp); }
+        else if (rc == 0) r->err = 0;
         else {
             unsigned char *b = read_all(tmp, &len);
             if (!b) r->err = 1;
@@ -1930,6 +1944,8 @@ static void load_source(const wchar_t *src0) {
         set_text(hStatus, L"该源已加载，未重复加载"); return;
     }
     loading = 1;
+    /* 加载提示必须有地方显示：空状态下源栏默认隐藏，先露出来再写文案 */
+    if (!src_bar_needed) { src_bar_needed = 1; relayout(); }
     wchar_t nm[128], st[512]; hist_name_of(src, nm, 128);
     swprintf(st, L"正在加载：%ls…", nm); set_text(hStatus, st);
     wchar_t ua[1024]; get_text(hUa, ua, 1024); if (!ua[0]) MultiByteToWideChar(CP_UTF8, 0, UA_STR, -1, ua, 1024);
@@ -1978,6 +1994,10 @@ static void paste_clipboard(void) {
 
     free(full);
     hist_add(name, src);
+    /* 新增源立刻露出源栏：否则空状态下下拉与状态栏都隐藏，
+       用户看不到新源名称、也看不到「正在加载：xxx」在拉哪个源 */
+    if (!src_bar_needed) { src_bar_needed = 1; relayout(); }
+    SendMessageW(hSrc, CB_SETCURSEL, 0, 0);   /* 下拉选中刚加入的新源 */
     load_source(src);   /* 命名确认后立刻加载新源 */
 }
 
@@ -2189,6 +2209,10 @@ static LRESULT CALLBACK chan_subproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
+        /* 先挂上主窗口句柄：WM_CREATE 及其后的 WM_SIZE 都发生在 CreateWindowExW 返回前，
+           此时 hMain 若仍为 NULL，relayout 里 GetClientRect 失败会拿到栈垃圾，
+           把源下拉宽度算成负数压成 0，启动后源栏永远看不见 */
+        hMain = h;
         /* 源下拉只显示名称：CBS_DROPDOWNLIST 不可编辑，选中即加载 */
         hSrc = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
             4, 4, 100, 200, h, (HMENU)ID_SRC, NULL, NULL);
@@ -2265,7 +2289,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         /* Ctrl+V 热键不再全局常驻：dock_tick 按需动态注册/注销，避免拦截其它应用的粘贴 */
         SetTimer(h, TIMER_ID, 60, NULL);
-        /* 启动无节目单：隐藏全部子控件，父窗口只留中英文说明 */
+        /* 启动无节目单：隐藏全部子控件，父窗口只留中英文说明；
+           有历史/恢复标记时先摆放源栏，否则下拉与状态条停在创建时的小坐标上看不见 */
+        dbglog("[wmcreate] sbn=%d hc=%d nh=%d last=%d", src_bar_needed, has_content, nhistory, last_src[0] ? 1 : 0);
+        relayout();
         update_controls_visible();
     }
     return 0;
@@ -2489,17 +2516,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_LOADRESULT: {
-        /* 后台加载完成：错误走历史移除 + 状态提示；成功才解析并恢复界面 */
+        /* 后台加载完成：错误走历史移除 + 状态提示；成功才解析并恢复界面。
+           无论成败，加载结束都必须把源栏摆到可见位置：失败后用户要能直接换源重试 */
         LoadResult *r = (LoadResult *)lp;
         loading = 0;
+        if (!src_bar_needed) src_bar_needed = 1;
+        relayout();
         InvalidateRect(hMain, NULL, FALSE);   /* 撤掉 spinner */
         wchar_t *src = r->src;
         if (!r->ok) {
             wchar_t reason[400];
             switch (r->err) {
-            case 0: swprintf(reason, L"加载失败：网络请求失败"); break;
+            case 0: swprintf(reason, L"加载失败：网络请求失败（可能无法连接或响应超时）"); break;
             case 1: swprintf(reason, L"加载失败：读取失败"); break;
             case 2: swprintf(reason, L"加载失败：文件不存在或地址无效"); break;
+            case 4: swprintf(reason, L"加载失败：下载超时，地址无响应"); break;
             default: swprintf(reason, r->html ? L"加载失败：地址返回的是网页，不是 m3u 播放列表"
                                               : L"加载失败：不是有效的 m3u 内容（需 #EXTM3U 头或频道地址列表）"); break;
             }
